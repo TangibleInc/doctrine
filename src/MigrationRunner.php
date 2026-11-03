@@ -13,6 +13,7 @@ use Doctrine\Migrations\Version\Direction;
 use Doctrine\Migrations\Version\ExecutionResult;
 use Doctrine\Migrations\Version\Version;
 use Doctrine\ORM\EntityManager;
+use Doctrine\ORM\Mapping\ManyToManyOwningSideMapping;
 
 /**
  * Runs Doctrine migrations in WordPress context.
@@ -302,49 +303,110 @@ class MigrationRunner {
 
         /** @var \PDO $pdo */
         $pdo = $this->entityManager->getConnection()->getNativeConnection();
-        $metadata = $this->entityManager->getMetadataFactory()->getAllMetadata();
 
-        foreach ($metadata as $classMetadata) {
-            $expectedTable = $classMetadata->getTableName();
+        // One listing, matched exactly. `SHOW TABLES LIKE ?` treats `_` as a
+        // wildcard, so a lookalike (`tngtestXitem_entity`) would count as the
+        // bare table and the decision below would act on the wrong name.
+        $existing = array_fill_keys($pdo->query('SHOW TABLES')->fetchAll(\PDO::FETCH_COLUMN), true);
 
-            // Derive the unprefixed name by replacing the full prefix with the bare prefix
-            if (!str_starts_with($expectedTable, $fullPrefix)) {
+        $renames = [];
+        $drops = [];
+        $conflicts = [];
+
+        foreach ($this->managedTables($fullPrefix, $barePrefix) as $unprefixedTable => $expectedTable) {
+            if (!isset($existing[$unprefixedTable])) {
                 continue;
             }
 
-            $unprefixedTable = $barePrefix.substr($expectedTable, \strlen($fullPrefix));
-
-            // Check if the old unprefixed table exists
-            $stmt = $pdo->prepare('SHOW TABLES LIKE ?');
-            $stmt->execute([$unprefixedTable]);
-            $unprefixedExists = (bool) $stmt->fetchColumn();
-
-            if (!$unprefixedExists) {
-                continue;
-            }
-
-            // Check if the target (prefixed) table already exists
-            $stmt = $pdo->prepare('SHOW TABLES LIKE ?');
-            $stmt->execute([$expectedTable]);
-            $prefixedExists = (bool) $stmt->fetchColumn();
-
-            if ($prefixedExists) {
-                // Both exist — drop the stale unprefixed duplicate. Disable FK
-                // checks first: leftover tables can carry foreign keys between
-                // each other (e.g. item.resource_id → resource), and we drop in
-                // metadata order rather than dependency order, so a parent could
-                // be dropped before its child and raise a 1451.
-                $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
-
-                try {
-                    $pdo->exec("DROP TABLE `{$unprefixedTable}`");
-                } finally {
-                    $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
-                }
+            if (!isset($existing[$expectedTable])) {
+                $renames[$unprefixedTable] = $expectedTable;
+            } elseif ($this->tableHasRows($pdo, $unprefixedTable)) {
+                $conflicts[$unprefixedTable] = $expectedTable;
             } else {
-                $pdo->exec("RENAME TABLE `{$unprefixedTable}` TO `{$expectedTable}`");
+                $drops[] = $unprefixedTable;
             }
         }
+
+        // Both names exist and the bare one holds rows: that is live data
+        // (a plugin moving onto the prefix) next to a table something else
+        // created first (a migration re-run, the CLI schema tool, a retry
+        // after a half-finished activation). Dropping either side guesses.
+        // Refuse before touching anything, so the run fails whole, names
+        // both tables, and retries once an operator has reconciled them.
+        if ($conflicts !== []) {
+            $pairs = [];
+            foreach ($conflicts as $bare => $prefixed) {
+                $pairs[] = "`{$bare}` (has rows) and `{$prefixed}`";
+            }
+
+            throw new \RuntimeException('Refusing to rename tables: both exist for '.implode(', ', $pairs).'. Move the rows into the prefixed table and drop the bare one, or drop the prefixed table if it is the stray, then reload.');
+        }
+
+        foreach ($renames as $unprefixedTable => $expectedTable) {
+            $pdo->exec("RENAME TABLE `{$unprefixedTable}` TO `{$expectedTable}`");
+        }
+
+        if ($drops !== []) {
+            // Empty bare leftovers next to live prefixed tables. Disable FK
+            // checks first: leftover tables can carry foreign keys between
+            // each other (e.g. item.resource_id → resource), and we drop in
+            // metadata order rather than dependency order, so a parent could
+            // be dropped before its child and raise a 1451.
+            $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
+
+            try {
+                foreach ($drops as $unprefixedTable) {
+                    $pdo->exec("DROP TABLE `{$unprefixedTable}`");
+                }
+            } finally {
+                $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
+            }
+        }
+    }
+
+    private function tableHasRows(\PDO $pdo, string $table): bool {
+        return (bool) $pdo->query("SELECT EXISTS (SELECT 1 FROM `{$table}` LIMIT 1)")->fetchColumn();
+    }
+
+    /**
+     * Every table the mapping owns, as bare name => fully prefixed name.
+     *
+     * Covers the entity tables and the join tables of owning-side many-to-many
+     * associations. Doctrine knows a join table only through the association
+     * mapping, so getAllMetadata() never lists it as a table name and a rename
+     * driven by table names alone leaves the link data behind under the bare
+     * name while the ORM queries the prefixed one.
+     *
+     * A mapping may spell a table either way: derived from the naming strategy
+     * (already carries the full prefix) or written out in the attribute as the
+     * bare name the middleware rewrites at runtime, e.g.
+     * `#[ORM\Table(name: 'myplugin_orgs')]`. Both forms are normalised here; a
+     * table under neither prefix is not ours and is left alone.
+     *
+     * @return array<string, string>
+     */
+    private function managedTables(string $fullPrefix, string $barePrefix): array {
+        $tables = [];
+
+        foreach ($this->entityManager->getMetadataFactory()->getAllMetadata() as $classMetadata) {
+            $names = [$classMetadata->getTableName()];
+
+            foreach ($classMetadata->getAssociationMappings() as $mapping) {
+                if ($mapping instanceof ManyToManyOwningSideMapping) {
+                    $names[] = $mapping->joinTable->name;
+                }
+            }
+
+            foreach ($names as $name) {
+                if (str_starts_with($name, $fullPrefix)) {
+                    $tables[$barePrefix.substr($name, \strlen($fullPrefix))] = $name;
+                } elseif (str_starts_with($name, $barePrefix)) {
+                    $tables[$name] = $fullPrefix.substr($name, \strlen($barePrefix));
+                }
+            }
+        }
+
+        return $tables;
     }
 
     private function generateProxyClasses(): void {

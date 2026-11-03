@@ -38,6 +38,14 @@ namespace Tangible\Doctrine;
  * @param array<callable():void> $initializers Callbacks run before Doctrine migrations on activation and
  *                                             version bump. Use for framework-bootstrap SQL (e.g. tangible-ddd's
  *                                             install_tables). Must be idempotent (CREATE TABLE IF NOT EXISTS).
+ *
+ * A plugin whose schema is optional on some sites (a feature the site has not
+ * turned on) can hold the migrations back with the
+ * `{$pluginSlug}_should_run_migrations` filter. While it returns false nothing
+ * runs — no initializer, no migration, no table — and the version option is
+ * left unstored, so the run happens on the first request where the filter
+ * returns true again. The filter must be registered before `plugins_loaded`
+ * priority 5 and must not touch the ORM, since the tables may not exist.
  */
 function register_migration_hooks(
     string $pluginFile,
@@ -48,13 +56,23 @@ function register_migration_hooks(
     array $excludedTables = [],
     array $initializers = [],
 ): void {
+    $shouldRunMigrations = static fn (): bool => (bool) apply_filters($pluginSlug.'_should_run_migrations', true);
+
     // Only store version once migrations succeed, so they retry on next
     // load. Recording it on the activation run too keeps the plugins_loaded
     // version check below from re-firing on the first regular boot after
     // activation — that re-run evicted EntityManager state mid-boot for no
     // schema benefit.
-    $runMigrations = static function () use ($pluginSlug, $entityPaths, $migrationsConfigPath, $excludedTables, $initializers, $version): array {
+    $runMigrations = static function () use ($pluginSlug, $entityPaths, $migrationsConfigPath, $excludedTables, $initializers, $version, $shouldRunMigrations): array {
         global $wpdb;
+
+        if (!$shouldRunMigrations()) {
+            return [
+                'success' => false,
+                'migrations_executed' => 0,
+                'skipped' => true,
+            ];
+        }
 
         $em = EntityManagerFactory::getInstance([
             'entity_paths' => $entityPaths,
@@ -78,10 +96,12 @@ function register_migration_hooks(
     register_activation_hook($pluginFile, $runMigrations);
 
     // Run on version update
-    add_action('plugins_loaded', static function () use ($pluginSlug, $entityPaths, $version, $runMigrations): void {
+    add_action('plugins_loaded', static function () use ($pluginSlug, $entityPaths, $version, $runMigrations, $shouldRunMigrations): void {
         $storedVersion = get_option($pluginSlug.'_version');
 
-        if (version_compare($version, $storedVersion ?: '0.0.0', 'gt')) {
+        // Checked here as well so a held-back site does not evict its
+        // EntityManager on every request.
+        if (version_compare($version, $storedVersion ?: '0.0.0', 'gt') && $shouldRunMigrations()) {
             // Clear stale metadata cache before running migrations
             EntityManagerFactory::clearMetadataCache([
                 'entity_paths' => $entityPaths,

@@ -1,0 +1,148 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tangible\Doctrine\Tests;
+
+use PHPUnit\Framework\TestCase;
+use Tangible\Doctrine\EntityManagerFactory;
+use Tangible\Doctrine\Tests\Stubs\WordPress;
+
+use function Tangible\Doctrine\register_migration_hooks;
+
+/**
+ * The `{slug}_should_run_migrations` filter: a plugin whose schema is optional
+ * on a site (MemberSync on a memberships-only site) returns false from it, and
+ * the hooks must then do nothing at all — no EntityManager, no table, no
+ * version stamp — on activation and on version bump alike. The positive path
+ * runs the fixture migration against a live MySQL, like MigrationRunnerTest,
+ * and skips when none is reachable.
+ */
+final class WordPressMigrationHooksTest extends TestCase {
+    private const PLUGIN_SLUG = 'tngtest';
+    private const VERSION = '9.9.9';
+
+    protected function setUp(): void {
+        WordPress::reset();
+        $GLOBALS['wpdb'] = (object) ['prefix' => 'wp_'];
+    }
+
+    protected function tearDown(): void {
+        $this->dropFixtureTables();
+        EntityManagerFactory::reset();
+        unset($GLOBALS['wpdb']);
+        WordPress::reset();
+    }
+
+    public function testHeldBackSiteRunsNothingOnActivation(): void {
+        WordPress::$filters[self::PLUGIN_SLUG.'_should_run_migrations'] = static fn (): bool => false;
+        $this->registerHooks();
+
+        $result = (WordPress::$activationHooks[__FILE__])();
+
+        self::assertSame(['success' => false, 'migrations_executed' => 0, 'skipped' => true], $result);
+        self::assertArrayNotHasKey(self::PLUGIN_SLUG.'_version', WordPress::$options, 'the version stays unstored so the run happens once the filter allows it');
+        self::assertArrayNotHasKey(self::PLUGIN_SLUG, $this->seededInstances(), 'no EntityManager is built for a held-back plugin');
+    }
+
+    public function testHeldBackSiteRunsNothingOnVersionBump(): void {
+        WordPress::$filters[self::PLUGIN_SLUG.'_should_run_migrations'] = static fn (): bool => false;
+        $this->registerHooks();
+
+        foreach (WordPress::$actions['plugins_loaded'] as $callback) {
+            $callback();
+        }
+
+        self::assertArrayNotHasKey(self::PLUGIN_SLUG.'_version', WordPress::$options);
+        self::assertArrayNotHasKey(self::PLUGIN_SLUG, $this->seededInstances());
+    }
+
+    public function testVersionBumpRunsMigrationsAndStoresTheVersionByDefault(): void {
+        $this->requireDatabase();
+        $this->registerHooks();
+
+        foreach (WordPress::$actions['plugins_loaded'] as $callback) {
+            $callback();
+        }
+
+        self::assertSame(self::VERSION, WordPress::$options[self::PLUGIN_SLUG.'_version'] ?? null, 'the version is stamped once the run succeeds');
+        self::assertTrue($this->tableExists('wp_tngtest_replay_a'), 'the fixture migration ran under the full prefix');
+    }
+
+    private function registerHooks(): void {
+        register_migration_hooks(
+            pluginFile: __FILE__,
+            pluginSlug: self::PLUGIN_SLUG,
+            version: self::VERSION,
+            entityPaths: [__DIR__.'/Fixtures/Entity'],
+            migrationsConfigPath: __DIR__.'/Fixtures/migrations.php',
+        );
+    }
+
+    /**
+     * The hooks build their EntityManager from the WordPress DB_* constants, so
+     * the positive test points those at the same throwaway database the runner
+     * tests use, creating it first. Constants are process-wide, hence the
+     * guards; nothing else in this suite connects through them.
+     */
+    private function requireDatabase(): void {
+        $host = getenv('WORDPRESS_DB_HOST') ?: 'db';
+        $port = (int) (getenv('WORDPRESS_DB_PORT') ?: 3306);
+        $user = getenv('DOCTRINE_TEST_DB_USER') ?: 'root';
+        $password = getenv('DOCTRINE_TEST_DB_PASSWORD');
+        if ($password === false) {
+            $password = getenv('WORDPRESS_DB_ROOT_PASSWORD') ?: '';
+        }
+
+        try {
+            $pdo = new \PDO("mysql:host={$host};port={$port}", $user, $password, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+            $pdo->exec('CREATE DATABASE IF NOT EXISTS tangible_doctrine_test');
+        } catch (\Throwable $e) {
+            self::markTestSkipped('MySQL/MariaDB not reachable for integration test: '.$e->getMessage());
+        }
+
+        \defined('DB_HOST') || \define('DB_HOST', $host.':'.$port);
+        \defined('DB_NAME') || \define('DB_NAME', 'tangible_doctrine_test');
+        \defined('DB_USER') || \define('DB_USER', $user);
+        \defined('DB_PASSWORD') || \define('DB_PASSWORD', $password);
+
+        $this->dropFixtureTables();
+    }
+
+    private function dropFixtureTables(): void {
+        $pdo = $this->pdo();
+        if ($pdo === null) {
+            return;
+        }
+
+        foreach (['wp_tngtest_replay_a', 'wp_tngtest_replay_b', 'doctrine_migration_versions'] as $table) {
+            $pdo->exec("DROP TABLE IF EXISTS `{$table}`");
+        }
+    }
+
+    private function tableExists(string $table): bool {
+        $stmt = $this->pdo()?->prepare(
+            'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ?'
+        );
+        $stmt?->execute([$table]);
+
+        return (bool) $stmt?->fetchColumn();
+    }
+
+    private function pdo(): ?\PDO {
+        if (!\defined('DB_HOST')) {
+            return null;
+        }
+
+        try {
+            return new \PDO('mysql:host='.str_replace(':', ';port=', DB_HOST).';dbname='.DB_NAME, DB_USER, DB_PASSWORD, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private function seededInstances(): array {
+        return (new \ReflectionClass(EntityManagerFactory::class))->getStaticPropertyValue('instances');
+    }
+}

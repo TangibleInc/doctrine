@@ -88,6 +88,15 @@ class EntityManagerFactory {
             $doctrineConfig->setAutoGenerateProxyClasses(
                 ProxyFactory::AUTOGENERATE_FILE_NOT_EXISTS_OR_CHANGED,
             );
+        } else {
+            // Production: write a proxy when its file is missing. The runner
+            // generates proxies on activation and on a version bump only, so
+            // a wiped cache directory (host cleanup, a reinstall of the same
+            // version, a temp-dir fallback) would otherwise fatal on the first
+            // entity load. Existing files are never checked or rewritten.
+            $doctrineConfig->setAutoGenerateProxyClasses(
+                ProxyFactory::AUTOGENERATE_FILE_NOT_EXISTS,
+            );
         }
 
         // Set naming strategy
@@ -225,17 +234,127 @@ class EntityManagerFactory {
             ];
         }
 
-        // Use WordPress database configuration
+        // Use WordPress database configuration. DB_HOST is WordPress notation
+        // (host, host:port, host:/socket, [ipv6]:port); pdo_mysql wants the
+        // parts spelled out, see resolveDbEndpoint().
+        $endpoint = self::resolveDbEndpoint(
+            \defined('DB_HOST') ? (string) DB_HOST : 'localhost',
+            (string) \ini_get('mysqli.default_port'),
+        );
+
+        $connection = [
+            'driver' => 'pdo_mysql',
+            'host' => $endpoint['host'],
+            'dbname' => \defined('DB_NAME') ? DB_NAME : '',
+            'user' => \defined('DB_USER') ? DB_USER : '',
+            'password' => \defined('DB_PASSWORD') ? DB_PASSWORD : '',
+            'charset' => \defined('DB_CHARSET') ? DB_CHARSET : 'utf8mb4',
+        ];
+
+        if ($endpoint['port'] !== null) {
+            $connection['port'] = $endpoint['port'];
+        }
+
+        if ($endpoint['unix_socket'] !== null) {
+            $connection['unix_socket'] = $endpoint['unix_socket'];
+        }
+
         return [
-            'connection' => [
-                'driver' => 'pdo_mysql',
-                'host' => \defined('DB_HOST') ? DB_HOST : 'localhost',
-                'dbname' => \defined('DB_NAME') ? DB_NAME : '',
-                'user' => \defined('DB_USER') ? DB_USER : '',
-                'password' => \defined('DB_PASSWORD') ? DB_PASSWORD : '',
-                'charset' => \defined('DB_CHARSET') ? DB_CHARSET : 'utf8mb4',
-            ],
+            'connection' => $connection,
             'dev_mode' => $isDev,  // Use the detected dev mode, not hardcoded false
+        ];
+    }
+
+    /**
+     * Resolve WordPress's DB_HOST notation into an explicit pdo_mysql endpoint.
+     *
+     * WordPress accepts "host", "host:port", "host:/path/to/socket",
+     * "host:port:/socket", "[ipv6]:port" and a bare IPv6 literal, and its
+     * mysqli layer also honours PHP's `mysqli.default_port`. pdo_mysql does
+     * none of that: handed the raw constant it treats "localhost:10095" as a
+     * host name, so every non-3306 setup (managed hosts, Local by Flywheel)
+     * fails to connect while WordPress itself is fine.
+     *
+     * When WordPress is loaded the split is `$wpdb->parse_db_host()` itself,
+     * so this cannot drift from what WordPress connected with. The fallback
+     * parser, for the CLI and the tests, follows the same steps.
+     *
+     * @param string $iniDefaultPort `mysqli.default_port`, used for a bare host; pdo_mysql has no default-port setting of its own
+     *
+     * @return array{host: string, port: ?int, unix_socket: ?string}
+     */
+    public static function resolveDbEndpoint(string $dbHost, string $iniDefaultPort = ''): array {
+        $endpoint = self::parseDbHostWithWordPress($dbHost) ?? self::parseDbHost($dbHost);
+
+        if ($endpoint['port'] === null && $endpoint['unix_socket'] === null && ctype_digit($iniDefaultPort) && (int) $iniDefaultPort > 0) {
+            $endpoint['port'] = (int) $iniDefaultPort;
+        }
+
+        return $endpoint;
+    }
+
+    /**
+     * @return ?array{host: string, port: ?int, unix_socket: ?string} null when WordPress is not loaded or could not parse the value
+     */
+    private static function parseDbHostWithWordPress(string $dbHost): ?array {
+        $wpdb = $GLOBALS['wpdb'] ?? null;
+
+        if (!\is_object($wpdb) || !method_exists($wpdb, 'parse_db_host')) {
+            return null;
+        }
+
+        $parts = $wpdb->parse_db_host($dbHost);
+
+        if (!\is_array($parts)) {
+            return null;
+        }
+
+        [$host, $port, $socket] = $parts;
+
+        return [
+            'host' => \is_string($host) && $host !== '' ? $host : 'localhost',
+            'port' => $port !== null && $port !== '' ? (int) $port : null,
+            'unix_socket' => \is_string($socket) && $socket !== '' ? $socket : null,
+        ];
+    }
+
+    /**
+     * The same split as wpdb::parse_db_host(): the socket is peeled off the
+     * right first (":/" starts it), then a host with more than one colon is
+     * an IPv6 address, optionally bracketed with a port, and anything else
+     * is host or host:port. Brackets are notation pdo_mysql does not want.
+     *
+     * @return array{host: string, port: ?int, unix_socket: ?string}
+     */
+    private static function parseDbHost(string $dbHost): array {
+        $host = $dbHost;
+        $port = null;
+        $socket = null;
+
+        $socketPos = strpos($host, ':/');
+
+        if ($socketPos !== false) {
+            $socket = substr($host, $socketPos + 1);
+            $host = substr($host, 0, $socketPos);
+        }
+
+        if (substr_count($host, ':') > 1) {
+            if (preg_match('/^\[?([0-9a-fA-F:]+)\]?(?::(\d+))?$/', $host, $m)) {
+                $host = $m[1];
+                $port = isset($m[2]) && $m[2] !== '' ? (int) $m[2] : null;
+            }
+        } elseif (str_contains($host, ':')) {
+            [$host, $suffix] = explode(':', $host, 2);
+
+            if (ctype_digit($suffix)) {
+                $port = (int) $suffix;
+            }
+        }
+
+        return [
+            'host' => $host !== '' ? $host : 'localhost',
+            'port' => $port,
+            'unix_socket' => $socket !== null && $socket !== '' ? $socket : null,
         ];
     }
 

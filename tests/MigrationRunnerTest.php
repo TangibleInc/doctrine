@@ -81,6 +81,109 @@ final class MigrationRunnerTest extends TestCase {
     }
 
     /**
+     * Both names exist and the bare table holds rows: that is live data next
+     * to a table something created first (a migration re-run, the CLI schema
+     * tool). Dropping the bare side, as the "stale duplicate" branch did,
+     * would destroy the data. The run must refuse before touching anything
+     * and name both tables.
+     */
+    public function testEnsureTablePrefixRefusesToDropABareTableThatHoldsRows(): void {
+        $pdo = $this->pdo();
+
+        $pdo->exec('CREATE TABLE tngtest_license (id INT AUTO_INCREMENT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB');
+        $pdo->exec('INSERT INTO tngtest_license (id) VALUES (1), (2)');
+        $pdo->exec('CREATE TABLE wp_tngtest_license (id INT AUTO_INCREMENT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB');
+
+        // A clean rename candidate alongside: it must not be renamed either,
+        // so the failed run leaves the schema exactly as it found it.
+        $pdo->exec('CREATE TABLE tngtest_actor (id INT AUTO_INCREMENT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB');
+
+        try {
+            $this->invokePrivate($this->makeRunner(), 'ensureTablePrefix');
+            self::fail('expected the run to refuse');
+        } catch (\RuntimeException $e) {
+            self::assertStringContainsString('`tngtest_license` (has rows) and `wp_tngtest_license`', $e->getMessage());
+        }
+
+        self::assertTrue($this->tableExists('tngtest_license'), 'the populated bare table is kept');
+        self::assertSame(2, (int) $pdo->query('SELECT COUNT(*) FROM tngtest_license')->fetchColumn());
+        self::assertTrue($this->tableExists('wp_tngtest_license'), 'the prefixed table is kept too');
+        self::assertTrue($this->tableExists('tngtest_actor'), 'nothing else is touched');
+        self::assertFalse($this->tableExists('wp_tngtest_actor'));
+    }
+
+    /**
+     * `SHOW TABLES LIKE ?` treats `_` as a wildcard, so a lookalike table
+     * (`tngtestXitem_entity`) answered for the bare `tngtest_item_entity`
+     * and the rename then failed on a table that does not exist. Exact
+     * matching leaves the lookalike alone.
+     */
+    public function testEnsureTablePrefixMatchesTableNamesExactly(): void {
+        $pdo = $this->pdo();
+
+        $pdo->exec('CREATE TABLE tngtestXitem_entity (id INT AUTO_INCREMENT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB');
+
+        $this->invokePrivate($this->makeRunner(), 'ensureTablePrefix');
+
+        self::assertTrue($this->tableExists('tngtestXitem_entity'), 'the lookalike is not ours');
+        self::assertFalse($this->tableExists('wp_tngtest_item_entity'));
+    }
+
+    /**
+     * MemberSync-shaped mapping: the entity tables and the owning-side
+     * many-to-many join table are all named explicitly with the bare prefix.
+     * Before the fix ensureTablePrefix() skipped every one of them — the entity
+     * tables because their metadata name does not start with the full prefix,
+     * the join table because getAllMetadata() never lists it as a table name —
+     * so the data stayed under the bare names while the ORM, through the
+     * middleware, queried the prefixed ones.
+     */
+    public function testEnsureTablePrefixRenamesExplicitlyNamedTablesAndTheirJoinTable(): void {
+        $pdo = $this->pdo();
+
+        $pdo->exec('CREATE TABLE tngtest_license (id INT AUTO_INCREMENT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB');
+        $pdo->exec('CREATE TABLE tngtest_actor (id INT AUTO_INCREMENT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB');
+        $pdo->exec(
+            'CREATE TABLE tngtest_license_actors ('
+            .'license_id INT NOT NULL, actor_id INT NOT NULL, PRIMARY KEY(license_id, actor_id), '
+            .'CONSTRAINT fk_tngtest_la_license FOREIGN KEY (license_id) REFERENCES tngtest_license (id) ON DELETE CASCADE, '
+            .'CONSTRAINT fk_tngtest_la_actor FOREIGN KEY (actor_id) REFERENCES tngtest_actor (id) ON DELETE CASCADE'
+            .') ENGINE=InnoDB'
+        );
+        $pdo->exec('INSERT INTO tngtest_license (id) VALUES (1)');
+        $pdo->exec('INSERT INTO tngtest_actor (id) VALUES (7)');
+        $pdo->exec('INSERT INTO tngtest_license_actors (license_id, actor_id) VALUES (1, 7)');
+
+        $this->invokePrivate($this->makeRunner(), 'ensureTablePrefix');
+
+        foreach (['license', 'actor', 'license_actors'] as $table) {
+            self::assertFalse($this->tableExists(self::BARE_PREFIX.$table), "bare {$table} table should be renamed away");
+            self::assertTrue($this->tableExists(self::FULL_PREFIX.$table), "prefixed {$table} table should exist");
+        }
+
+        $links = (int) $pdo->query('SELECT COUNT(*) FROM wp_tngtest_license_actors WHERE license_id = 1 AND actor_id = 7')->fetchColumn();
+        self::assertSame(1, $links, 'link rows travel with the rename');
+    }
+
+    /**
+     * A join table the naming strategy named (no JoinTable attribute) carries
+     * the full prefix in metadata, like a derived entity table. The bare
+     * counterpart a CLI run leaves behind must be renamed as well.
+     */
+    public function testEnsureTablePrefixRenamesDerivedJoinTables(): void {
+        $pdo = $this->pdo();
+
+        $pdo->exec('CREATE TABLE tngtest_tag_entity (id INT AUTO_INCREMENT NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB');
+        $pdo->exec('CREATE TABLE tngtest_tag_entity_item_entity (tag_entity_id INT NOT NULL, item_entity_id INT NOT NULL, PRIMARY KEY(tag_entity_id, item_entity_id)) ENGINE=InnoDB');
+
+        $this->invokePrivate($this->makeRunner(), 'ensureTablePrefix');
+
+        self::assertFalse($this->tableExists('tngtest_tag_entity_item_entity'));
+        self::assertTrue($this->tableExists('wp_tngtest_tag_entity_item_entity'), 'derived join table should be renamed');
+        self::assertTrue($this->tableExists('wp_tngtest_tag_entity'));
+    }
+
+    /**
      * A migration whose first statement already ran (its table exists) but
      * whose later statements did not must be completed on replay rather than
      * marked done with the remainder silently skipped.
@@ -176,15 +279,22 @@ final class MigrationRunnerTest extends TestCase {
         $pdo = $this->pdo();
         $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
 
-        foreach ([
-            self::BARE_PREFIX.'item_entity',
-            self::BARE_PREFIX.'resource_entity',
-            self::FULL_PREFIX.'item_entity',
-            self::FULL_PREFIX.'resource_entity',
-            self::FULL_PREFIX.'replay_a',
-            self::FULL_PREFIX.'replay_b',
-            'doctrine_migration_versions',
-        ] as $table) {
+        $fixtureTables = [
+            'item_entity',
+            'resource_entity',
+            'license',
+            'actor',
+            'license_actors',
+            'tag_entity',
+            'tag_entity_item_entity',
+        ];
+
+        foreach ($fixtureTables as $table) {
+            $pdo->exec('DROP TABLE IF EXISTS `'.self::BARE_PREFIX.$table.'`');
+            $pdo->exec('DROP TABLE IF EXISTS `'.self::FULL_PREFIX.$table.'`');
+        }
+
+        foreach ([self::FULL_PREFIX.'replay_a', self::FULL_PREFIX.'replay_b', 'tngtestXitem_entity', 'doctrine_migration_versions'] as $table) {
             $pdo->exec("DROP TABLE IF EXISTS `{$table}`");
         }
 
