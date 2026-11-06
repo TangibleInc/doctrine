@@ -28,6 +28,22 @@ class EntityManagerFactory {
 
     private static ?Serializer $serializer = null;
 
+    /**
+     * The prefix of every table this configuration's EntityManager uses:
+     * the site prefix ($wpdb->prefix, which ends in an underscore, e.g.
+     * "wp_"), then the plugin slug and an underscore. Without a site prefix
+     * (the CLI, a migration diff) the tables are bare, e.g. "tangible_lms_".
+     *
+     * Builds nothing and touches no database, so a plugin can probe its own
+     * tables with $wpdb before, or without, loading Doctrine, using the same
+     * rule as create().
+     *
+     * @param array{plugin_slug?: string, table_prefix?: string} $config the keys create() reads
+     */
+    public static function tablePrefix(array $config): string {
+        return ($config['table_prefix'] ?? '').($config['plugin_slug'] ?? 'tangible').'_';
+    }
+
     public static function create(array $config = []): EntityManager {
         // Determine if we're in development mode
         $isDev = self::isDevelopmentMode($config);
@@ -45,7 +61,6 @@ class EntityManagerFactory {
         $paths = $config['entity_paths'] ?? [__DIR__.'/../Entity/'];
         $isDevMode = $dbConfig['dev_mode'] ?? false;
         $plugin_slug = $config['plugin_slug'] ?? 'tangible';
-        $table_prefix = $config['table_prefix'] ?? '';
 
         // Set proxy directory - use a writable location
         $proxyDir = $config['proxy_dir'] ?? self::resolveProxyDir($plugin_slug);
@@ -100,11 +115,7 @@ class EntityManagerFactory {
         }
 
         // Set naming strategy
-        // $table_prefix comes from $wpdb->prefix which already includes a trailing underscore (e.g. "wp_")
-        $naming_strategy_prefix = $plugin_slug.'_';
-        if (!empty($table_prefix)) {
-            $naming_strategy_prefix = $table_prefix.$naming_strategy_prefix;
-        }
+        $naming_strategy_prefix = self::tablePrefix($config);
         $doctrineConfig->setNamingStrategy(new NamingStrategy($naming_strategy_prefix));
 
         // Middlewares: table prefix rewriter (always) + query logger (dev only)
