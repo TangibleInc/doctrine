@@ -2,185 +2,67 @@
 
 declare(strict_types=1);
 
-/**
- * File: src/Database/WordPressQueryLogger.php.
- *
- * Doctrine Middleware that logs queries to WordPress's $wpdb->queries array
- * This allows debugging plugins like Query Monitor to display Doctrine queries
- */
-
 namespace Tangible\Doctrine;
 
+use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Driver\API\ExceptionConverter;
 use Doctrine\DBAL\Driver as DriverInterface;
 use Doctrine\DBAL\Driver\Connection as ConnectionInterface;
+use Doctrine\DBAL\Driver\Middleware\AbstractStatementMiddleware;
 use Doctrine\DBAL\Driver\Middleware as MiddlewareInterface;
 use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\Driver\Statement as StatementInterface;
 use Doctrine\DBAL\ParameterType;
+use Doctrine\DBAL\Platforms\AbstractPlatform;
 
 /**
- * Middleware that logs all Doctrine queries to WordPress's query log.
+ * Logs every Doctrine query to $wpdb->queries, where Query Monitor and other
+ * debugging plugins read WordPress's own queries. Active while SAVEQUERIES is
+ * on (EntityManagerFactory adds it then).
+ *
+ * Each entry names the code that ran the query, not Doctrine or this logger:
+ * as a caller chain in WordPress's format, and, when Query Monitor's db.php
+ * drop-in is active, as a Query Monitor trace, so its callers and components
+ * views group Doctrine queries with the plugin code that made them.
  */
 class WordPressQueryLogger implements MiddlewareInterface {
+    // The driver and connection forward by hand rather than extending DBAL's
+    // abstract middlewares: those declare themselves version- and
+    // server-info-aware, which turns on DBAL's server version detection, and
+    // the connection beneath this one (TablePrefixConnection) cannot answer
+    // it, so the abstract connection throws.
     public function wrap(DriverInterface $driver): DriverInterface {
         return new class($driver) implements DriverInterface {
-            private DriverInterface $driver;
-
-            public function __construct(DriverInterface $driver) {
-                $this->driver = $driver;
+            public function __construct(private readonly DriverInterface $driver) {
             }
 
             public function connect(#[\SensitiveParameter] array $params): ConnectionInterface {
                 return new class($this->driver->connect($params)) implements ConnectionInterface {
-                    private ConnectionInterface $connection;
-
-                    public function __construct(ConnectionInterface $connection) {
-                        $this->connection = $connection;
+                    public function __construct(private readonly ConnectionInterface $connection) {
                     }
 
                     public function prepare(string $sql): StatementInterface {
-                        return new class($this->connection->prepare($sql), $sql) implements StatementInterface {
-                            private StatementInterface $statement;
-                            private string $sql;
-                            private float $startTime;
-
-                            public function __construct(StatementInterface $statement, string $sql) {
-                                $this->statement = $statement;
-                                $this->sql = $sql;
-                            }
-
-                            public function bindValue($param, $value, $type = ParameterType::STRING): bool {
-                                return $this->statement->bindValue($param, $value, $type);
-                            }
-
-                            public function bindParam($param, &$variable, $type = null, $length = null): bool {
-                                return $this->statement->bindParam($param, $variable, $type, $length);
+                        return new class($this->connection->prepare($sql), $sql) extends AbstractStatementMiddleware {
+                            public function __construct(StatementInterface $statement, private readonly string $sql) {
+                                parent::__construct($statement);
                             }
 
                             public function execute($params = null): Result {
-                                $this->startTime = microtime(true);
-
-                                try {
-                                    $result = $this->statement->execute($params);
-                                    $this->logQuery(null);
-
-                                    return $result;
-                                } catch (\Throwable $e) {
-                                    $this->logQuery($e);
-                                    throw $e;
-                                }
-                            }
-
-                            private function logQuery(?\Throwable $exception): void {
-                                global $wpdb;
-
-                                // Only log if SAVEQUERIES is enabled
-                                if (!\defined('SAVEQUERIES') || !SAVEQUERIES) {
-                                    return;
-                                }
-
-                                // Calculate query time
-                                $queryTime = microtime(true) - $this->startTime;
-
-                                // Get the stack trace to show where the query was called from
-                                $backtrace = debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS);
-
-                                // Find the first non-Doctrine call in the stack
-                                $caller = 'Unknown';
-                                foreach ($backtrace as $trace) {
-                                    if (isset($trace['file'])
-                                         && !str_contains($trace['file'], 'vendor/doctrine')
-                                         && !str_contains($trace['file'], 'src/Database')) {
-                                        $caller = ($trace['file'] ?? '').':'.($trace['line'] ?? '0');
-                                        break;
-                                    }
-                                }
-
-                                // Add error information if query failed
-                                $errorInfo = null;
-                                if ($exception) {
-                                    $errorInfo = $exception->getMessage();
-                                }
-
-                                // Format the query entry to match WordPress's format:
-                                // [ query, execution_time, caller, start_time, custom_data ]
-                                $queryEntry = [
-                                    $this->sql,
-                                    $queryTime,
-                                    $caller,
-                                    $this->startTime,
-                                    [
-                                        'source' => 'doctrine',
-                                        'error' => $errorInfo,
-                                    ],
-                                ];
-
-                                // Add to WordPress query log
-                                if (!\is_array($wpdb->queries)) {
-                                    $wpdb->queries = [];
-                                }
-
-                                $wpdb->queries[] = $queryEntry;
+                                return WordPressQueryLogger::timed($this->sql, fn () => parent::execute($params));
                             }
                         };
                     }
 
                     public function query(string $sql): Result {
-                        global $wpdb;
-
-                        $startTime = microtime(true);
-
-                        try {
-                            $result = $this->connection->query($sql);
-
-                            // Log the query
-                            if (\defined('SAVEQUERIES') && SAVEQUERIES) {
-                                $queryTime = microtime(true) - $startTime;
-
-                                $backtrace = debug_backtrace(\DEBUG_BACKTRACE_IGNORE_ARGS);
-                                $caller = 'Unknown';
-                                foreach ($backtrace as $trace) {
-                                    if (isset($trace['file'])
-                                         && !str_contains($trace['file'], 'vendor/doctrine')
-                                         && !str_contains($trace['file'], 'src/Database')) {
-                                        $caller = ($trace['file'] ?? '').':'.($trace['line'] ?? '0');
-                                        break;
-                                    }
-                                }
-
-                                $wpdb->log_query(
-                                    $sql,
-                                    $queryTime,
-                                    $caller,
-                                    $startTime,
-                                    ['source' => 'doctrine']
-                                );
-                            }
-
-                            return $result;
-                        } catch (\Throwable $e) {
-                            // Log failed query
-                            if (\defined('SAVEQUERIES') && SAVEQUERIES) {
-                                $queryTime = microtime(true) - $startTime;
-
-                                $wpdb->log_query(
-                                    $sql,
-                                    $queryTime,
-                                    'doctrine-error',
-                                    $startTime,
-                                    [
-                                        'source' => 'doctrine',
-                                        'error' => $e->getMessage(),
-                                    ]
-                                );
-                            }
-
-                            throw $e;
-                        }
+                        return WordPressQueryLogger::timed($sql, fn () => $this->connection->query($sql));
                     }
 
                     public function exec(string $sql): int {
-                        return $this->connection->exec($sql);
+                        return WordPressQueryLogger::timed($sql, fn () => $this->connection->exec($sql));
+                    }
+
+                    public function quote($value, $type = ParameterType::STRING) {
+                        return $this->connection->quote($value, $type);
                     }
 
                     public function lastInsertId($name = null) {
@@ -202,10 +84,6 @@ class WordPressQueryLogger implements MiddlewareInterface {
                     public function getNativeConnection(): mixed {
                         return $this->connection->getNativeConnection();
                     }
-
-                    public function quote($value, $type = ParameterType::STRING) {
-                        return $this->connection->quote($value, $type);
-                    }
                 };
             }
 
@@ -213,16 +91,130 @@ class WordPressQueryLogger implements MiddlewareInterface {
                 return $this->driver->getDatabasePlatform();
             }
 
-            public function getSchemaManager(
-                \Doctrine\DBAL\Connection $connection,
-                \Doctrine\DBAL\Platforms\AbstractPlatform $platform
-            ) {
-                return $this->driver->getSchemaManager($connection, $platform);
+            public function getSchemaManager(Connection $conn, AbstractPlatform $platform) {
+                return $this->driver->getSchemaManager($conn, $platform);
             }
 
-            public function getExceptionConverter(): DriverInterface\API\ExceptionConverter {
+            public function getExceptionConverter(): ExceptionConverter {
                 return $this->driver->getExceptionConverter();
             }
         };
+    }
+
+    /**
+     * Run a query and log it, failed or not.
+     *
+     * @internal called by the wrappers above
+     *
+     * @template T
+     *
+     * @param callable(): T $run
+     *
+     * @return T
+     */
+    public static function timed(string $sql, callable $run): mixed {
+        $start = microtime(true);
+        try {
+            $result = $run();
+        } catch (\Throwable $e) {
+            self::record($sql, $start, $e);
+
+            throw $e;
+        }
+        self::record($sql, $start, null);
+
+        return $result;
+    }
+
+    private static function record(string $sql, float $start, ?\Throwable $error): void {
+        global $wpdb;
+
+        if (!\defined('SAVEQUERIES') || !SAVEQUERIES || !\is_object($wpdb)) {
+            return;
+        }
+
+        $elapsed = microtime(true) - $start;
+        // With arguments, as wp_debug_backtrace_summary() takes it: an
+        // include frame names the included file only in its arguments.
+        $callers = self::callers(debug_backtrace(0));
+
+        $data = ['source' => 'doctrine'];
+        if ($error !== null) {
+            $data['error'] = $error->getMessage();
+        }
+        if (\function_exists('apply_filters')) {
+            $data = apply_filters('log_query_custom_data', $data, $sql, $elapsed, $callers, $start);
+        }
+
+        // The layout $wpdb->log_query() writes: query, time, callers, start, data.
+        $entry = [$sql, $elapsed, $callers, $start, $data];
+
+        // Query Monitor's drop-in gives every $wpdb row a trace. Add one only
+        // alongside it: Query Monitor carries the last trace it saw over to
+        // later rows that have none, so a trace here without the drop-in would
+        // misattribute the $wpdb queries that follow.
+        if (self::queryMonitorDropInActive($wpdb)) {
+            $backtrace = self::queryMonitorTraceClass();
+            $entry['trace'] = new $backtrace([
+                'ignore_namespace' => ['Doctrine' => true],
+                'ignore_class' => [self::class => true],
+            ]);
+        }
+
+        if (!\is_array($wpdb->queries)) {
+            $wpdb->queries = [];
+        }
+        $wpdb->queries[] = $entry;
+    }
+
+    // Query Monitor is an optional plugin, so its classes are named by string.
+    private static function queryMonitorDropInActive(object $wpdb): bool {
+        return is_a($wpdb, 'QM_DB') && class_exists(self::queryMonitorTraceClass(), false);
+    }
+
+    private static function queryMonitorTraceClass(): string {
+        return 'QM_Backtrace';
+    }
+
+    /**
+     * The calling code as wp_debug_backtrace_summary() writes it, outermost
+     * call first: "require('wp-blog-header.php'), WP->main, Foo->bar". Frames
+     * inside Doctrine, the DBAL middlewares (their classes extend or implement
+     * Doctrine's) and this logger are left out.
+     *
+     * @param list<array{function: string, class?: string, type?: string, args?: list<mixed>}> $frames innermost first
+     *
+     * @internal public for tests
+     */
+    public static function callers(array $frames): string {
+        $calls = [];
+        foreach ($frames as $frame) {
+            $class = $frame['class'] ?? null;
+            if ($class !== null && (str_starts_with($class, 'Doctrine\\') || $class === self::class)) {
+                continue;
+            }
+
+            if ($class !== null) {
+                $calls[] = $class.($frame['type'] ?? '->').$frame['function'];
+            } elseif (\in_array($frame['function'], ['include', 'include_once', 'require', 'require_once'], true)) {
+                $calls[] = $frame['function']."('".self::relativePath((string) ($frame['args'][0] ?? ''))."')";
+            } else {
+                $calls[] = $frame['function'];
+            }
+        }
+
+        return implode(', ', array_reverse($calls));
+    }
+
+    private static function relativePath(string $file): string {
+        $file = str_replace('\\', '/', $file);
+        if (\defined('ABSPATH')) {
+            $root = str_replace('\\', '/', (string) ABSPATH);
+            if ($root !== '' && str_starts_with($file, $root)) {
+                return substr($file, \strlen($root));
+            }
+        }
+
+        return basename($file);
     }
 }
