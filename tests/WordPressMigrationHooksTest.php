@@ -6,6 +6,7 @@ namespace Tangible\Doctrine\Tests;
 
 use PHPUnit\Framework\TestCase;
 use Tangible\Doctrine\EntityManagerFactory;
+use Tangible\Doctrine\Tests\Stubs\FakeWpdb;
 use Tangible\Doctrine\Tests\Stubs\WordPress;
 
 use function Tangible\Doctrine\register_migration_hooks;
@@ -22,9 +23,12 @@ final class WordPressMigrationHooksTest extends TestCase {
     private const PLUGIN_SLUG = 'tngtest';
     private const VERSION = '9.9.9';
 
+    private FakeWpdb $wpdb;
+
     protected function setUp(): void {
         WordPress::reset();
-        $GLOBALS['wpdb'] = (object) ['prefix' => 'wp_'];
+        $this->wpdb = new FakeWpdb();
+        $GLOBALS['wpdb'] = $this->wpdb;
     }
 
     protected function tearDown(): void {
@@ -67,6 +71,92 @@ final class WordPressMigrationHooksTest extends TestCase {
 
         self::assertSame(self::VERSION, WordPress::$options[self::PLUGIN_SLUG.'_version'] ?? null, 'the version is stamped once the run succeeds');
         self::assertTrue($this->tableExists('wp_tngtest_replay_a'), 'the fixture migration ran under the full prefix');
+        self::assertTrue($this->wpdb->took_the_lock(), 'the run holds the upgrade lock');
+        self::assertTrue($this->wpdb->released_the_lock(), 'and releases it afterwards');
+    }
+
+    /**
+     * Every request that sees the old version used to run the upgrade at
+     * once: their dbDelta calls and migrations raced, and all but the first
+     * failed ("Duplicate column name"). A request that finds another one
+     * upgrading now leaves it alone and serves as before.
+     */
+    public function testAVersionBumpLeavesTheUpgradeToTheRequestHoldingTheLock(): void {
+        $this->wpdb->lock_free = false;
+        $this->registerHooks();
+
+        foreach (WordPress::$actions['plugins_loaded'] as $callback) {
+            $callback();
+        }
+
+        self::assertArrayNotHasKey(self::PLUGIN_SLUG.'_version', WordPress::$options);
+        self::assertArrayNotHasKey(self::PLUGIN_SLUG, $this->seededInstances(), 'no EntityManager, no migration');
+        self::assertFalse($this->wpdb->released_the_lock(), 'a lock this request never held is not released');
+    }
+
+    /**
+     * The request may have read the old version just before another one
+     * finished the upgrade. Once it holds the lock it reads the stored version
+     * again, from the database rather than its option cache, and stops.
+     */
+    public function testAnUpgradeFinishedWhileWaitingIsNotRunAgain(): void {
+        $this->wpdb->stored_version = self::VERSION;
+        $this->registerHooks();
+
+        foreach (WordPress::$actions['plugins_loaded'] as $callback) {
+            $callback();
+        }
+
+        self::assertArrayNotHasKey(self::PLUGIN_SLUG, $this->seededInstances(), 'no EntityManager, no migration');
+        self::assertTrue($this->wpdb->released_the_lock());
+    }
+
+    public function testActivationLeavesTheUpgradeToTheRequestHoldingTheLock(): void {
+        $this->wpdb->lock_free = false;
+        $this->registerHooks();
+
+        $result = (WordPress::$activationHooks[__FILE__])();
+
+        self::assertSame(['success' => false, 'migrations_executed' => 0, 'skipped' => true], $result);
+        self::assertArrayNotHasKey(self::PLUGIN_SLUG, $this->seededInstances());
+    }
+
+    /**
+     * GET_LOCK is server-wide, so the name carries the database and the site
+     * prefix: two sites on one MySQL server must not block each other.
+     */
+    public function testTheLockIsNamedForThisDatabaseAndSite(): void {
+        $this->wpdb->lock_free = false;
+        $this->registerHooks();
+
+        foreach (WordPress::$actions['plugins_loaded'] as $callback) {
+            $callback();
+        }
+
+        self::assertStringContainsString("SELECT GET_LOCK(CONCAT('tangible_migrations_', MD5(CONCAT(DATABASE(), 'wp_tngtest'))), 0)", $this->wpdb->queries[0] ?? '');
+    }
+
+    /**
+     * The lock as MySQL sees it: while another session holds this site's
+     * lock, the hooks skip the run; once it is released, they take it.
+     */
+    public function testTheLockHoldsOnARealServer(): void {
+        $this->requireDatabase();
+        $pdo = $this->pdo();
+        \assert($pdo !== null);
+        $this->wpdb->forward_locks_to($pdo);
+        $name = "CONCAT('tangible_migrations_', MD5(CONCAT(DATABASE(), 'wp_tngtest')))";
+        $other_session = $this->pdo();
+        \assert($other_session !== null);
+        self::assertSame('1', (string) $other_session->query("SELECT GET_LOCK({$name}, 0)")->fetchColumn());
+
+        $held = \Tangible\Doctrine\with_upgrade_lock(self::PLUGIN_SLUG, static fn (): string => 'ran');
+        $other_session->query("SELECT RELEASE_LOCK({$name})");
+        $free = \Tangible\Doctrine\with_upgrade_lock(self::PLUGIN_SLUG, static fn (): string => 'ran');
+
+        self::assertNull($held, 'another session holds the lock: nothing runs');
+        self::assertSame('ran', $free);
+        self::assertSame('0', (string) $other_session->query("SELECT IS_USED_LOCK({$name}) IS NOT NULL")->fetchColumn(), 'released after the run');
     }
 
     private function registerHooks(): void {

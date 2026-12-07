@@ -46,6 +46,13 @@ namespace Tangible\Doctrine;
  * left unstored, so the run happens on the first request where the filter
  * returns true again. The filter must be registered before `plugins_loaded`
  * priority 5 and must not touch the ORM, since the tables may not exist.
+ *
+ * One request upgrades at a time. Until the run records the new version,
+ * every request sees the old one, and without a lock they all upgraded at
+ * once: their initializers and migrations raced, and every one but the first
+ * failed. The run now holds a MySQL named lock and a request that cannot take
+ * it skips the upgrade, serving with the schema it finds, as it would have
+ * while the other run was under way. The lock is taken without waiting.
  */
 function register_migration_hooks(
     string $pluginFile,
@@ -92,8 +99,20 @@ function register_migration_hooks(
         return $result;
     };
 
+    $skipped = [
+        'success' => false,
+        'migrations_executed' => 0,
+        'skipped' => true,
+    ];
+
     // Run on plugin activation
-    register_activation_hook($pluginFile, $runMigrations);
+    register_activation_hook($pluginFile, static function () use ($pluginSlug, $runMigrations, $shouldRunMigrations, $skipped): array {
+        if (!$shouldRunMigrations()) {
+            return $skipped;
+        }
+
+        return with_upgrade_lock($pluginSlug, $runMigrations) ?? $skipped;
+    });
 
     // Run on version update
     add_action('plugins_loaded', static function () use ($pluginSlug, $entityPaths, $version, $runMigrations, $shouldRunMigrations): void {
@@ -102,15 +121,67 @@ function register_migration_hooks(
         // Checked here as well so a held-back site does not evict its
         // EntityManager on every request.
         if (version_compare($version, $storedVersion ?: '0.0.0', 'gt') && $shouldRunMigrations()) {
-            // Clear stale metadata cache before running migrations
-            EntityManagerFactory::clearMetadataCache([
-                'entity_paths' => $entityPaths,
-                'plugin_slug' => $pluginSlug,
-            ]);
+            with_upgrade_lock($pluginSlug, static function () use ($pluginSlug, $entityPaths, $version, $runMigrations): array {
+                // Another request may have finished the upgrade after this
+                // one read the version above.
+                if (!version_compare($version, stored_version($pluginSlug) ?: '0.0.0', 'gt')) {
+                    return [];
+                }
 
-            $runMigrations();
+                // Clear stale metadata cache before running migrations
+                EntityManagerFactory::clearMetadataCache([
+                    'entity_paths' => $entityPaths,
+                    'plugin_slug' => $pluginSlug,
+                ]);
+
+                return $runMigrations();
+            });
         }
     }, 5); // Priority 5 to run before most other plugins_loaded hooks
+}
+
+/**
+ * Run $run while holding this site's upgrade lock for the plugin, or return
+ * null without running it when another request holds the lock.
+ *
+ * GET_LOCK is server-wide, so the name carries the database and the table
+ * prefix (hashed: lock names are capped at 64 characters), and two sites on
+ * one MySQL server never block each other.
+ *
+ * @param callable(): mixed $run
+ *
+ * @return mixed what $run returned, or null when it did not run
+ *
+ * @internal
+ */
+function with_upgrade_lock(string $pluginSlug, callable $run): mixed {
+    global $wpdb;
+
+    $name = $wpdb->prepare("CONCAT('tangible_migrations_', MD5(CONCAT(DATABASE(), %s)))", $wpdb->prefix.$pluginSlug);
+    if ((string) $wpdb->get_var("SELECT GET_LOCK({$name}, 0)") !== '1') {
+        return null;
+    }
+
+    try {
+        return $run();
+    } finally {
+        $wpdb->get_var("SELECT RELEASE_LOCK({$name})");
+    }
+}
+
+/**
+ * The stored version as the database has it now. get_option() answers from
+ * this request's option cache, which cannot see another request's update.
+ *
+ * @internal
+ */
+function stored_version(string $pluginSlug): string {
+    global $wpdb;
+
+    return (string) $wpdb->get_var($wpdb->prepare(
+        "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1",
+        $pluginSlug.'_version',
+    ));
 }
 
 /**
