@@ -28,4 +28,13 @@ trait UsesDoctrine {
             ? EntityManagerFactory::getInstanceForPlugin($this->doctrine_plugin_slug)
             : EntityManagerFactory::getInstance();
     }
+
+    /**
+     * Replace this plugin's EntityManager if a failed flush or transaction
+     * closed it, so the writes that come after in the same process still
+     * work. See EntityManagerFactory::reopenIfClosed().
+     */
+    public function reopen_entity_manager(): EntityManager {
+        return EntityManagerFactory::reopenIfClosed($this->doctrine_plugin_slug);
+    }
 }

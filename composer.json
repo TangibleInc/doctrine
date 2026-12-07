@@ -38,9 +38,13 @@
     "symfony/property-access": "^7.3.3"
   },
   "require-dev": {
+    "league/tactician": "^2.0-rc1",
     "phpunit/phpunit": "^9",
     "yoast/phpunit-polyfills": "^1.0",
     "symfony/phpunit-bridge": "^7.3",
     "symfony/dotenv": "^7"
+  },
+  "suggest": {
+    "league/tactician": "To run commands in a transaction with TransactionMiddleware"
   }
 }

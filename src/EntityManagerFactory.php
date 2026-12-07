@@ -133,6 +133,12 @@ class EntityManagerFactory {
         // Create connection
         $connection = DriverManager::getConnection($dbConfig['connection'], $doctrineConfig);
 
+        // A flush inside a command's transaction is a nested transaction.
+        // Without savepoints a failed one marks the whole outer transaction
+        // rollback-only, so nothing after it in that transaction can commit.
+        // DBAL 4 always nests with savepoints; DBAL 3 deprecates doing without.
+        $connection->setNestTransactionsWithSavepoints(true);
+
         // Tables in 'excluded_tables' share our prefix but are owned by another
         // component (e.g. the tangible-ddd framework installs its own tables via
         // raw SQL). Hide them from schema introspection so migration:diff does
@@ -202,6 +208,35 @@ class EntityManagerFactory {
         }
 
         return self::getInstance();
+    }
+
+    /**
+     * The plugin's EntityManager, replaced by a new one if it is closed.
+     *
+     * Doctrine closes an EntityManager for good when a flush fails or a
+     * wrapInTransaction() callback throws. Every repository of the plugin
+     * resolves the same instance on each call, so one refused write would
+     * otherwise fail every write after it in the PHP process: the rest of an
+     * outbox batch, or of a loop of commands. The replacement shares the
+     * closed one's connection and configuration (no new database connection),
+     * and starts with an empty identity map, as after clear().
+     *
+     * Resolves the instance the way getInstanceForPlugin() does, so a slug
+     * that falls back to the default instance reopens that one.
+     */
+    public static function reopenIfClosed(?string $plugin_slug = null): EntityManager {
+        $current = $plugin_slug !== null ? self::getInstanceForPlugin($plugin_slug) : self::getInstance();
+        if ($current->isOpen()) {
+            return $current;
+        }
+
+        $reopened = new EntityManager($current->getConnection(), $current->getConfiguration(), $current->getEventManager());
+        $slug = array_search($current, self::$instances, true);
+        if ($slug !== false) {
+            self::$instances[$slug] = $reopened;
+        }
+
+        return $reopened;
     }
 
     public static function getSerializer(): Serializer {

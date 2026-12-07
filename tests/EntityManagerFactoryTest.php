@@ -81,4 +81,55 @@ final class EntityManagerFactoryTest extends TestCase {
 
         $this->assertTrue(true);
     }
+
+    /**
+     * Doctrine closes an EntityManager for good when a flush fails or a
+     * wrapped transaction throws, and every repository of the plugin shares
+     * it, so one refused write used to cost every write after it in the same
+     * PHP process: the rest of an outbox batch.
+     */
+    public function testAClosedEntityManagerIsReplacedOnTheSameConnection(): void {
+        $closed = $this->seed('tngtest_a');
+        $closed->close();
+
+        $reopened = EntityManagerFactory::reopenIfClosed('tngtest_a');
+
+        $this->assertTrue($reopened->isOpen());
+        $this->assertNotSame($closed, $reopened);
+        $this->assertSame($closed->getConnection(), $reopened->getConnection(), 'no new database connection');
+        $this->assertSame($closed->getConfiguration(), $reopened->getConfiguration());
+        $this->assertSame($reopened, EntityManagerFactory::getInstanceForPlugin('tngtest_a'), 'repositories resolve the new one');
+    }
+
+    /**
+     * A failed flush inside a transaction rolls back to its savepoint instead
+     * of dooming the whole transaction.
+     */
+    public function testConnectionsNestTransactionsWithSavepoints(): void {
+        $this->assertTrue($this->seed('tngtest_a')->getConnection()->getNestTransactionsWithSavepoints());
+    }
+
+    public function testAnOpenEntityManagerIsLeftAlone(): void {
+        $open = $this->seed('tngtest_a');
+
+        $this->assertSame($open, EntityManagerFactory::reopenIfClosed('tngtest_a'));
+    }
+
+    public function testReopeningOnePluginLeavesTheOthersAlone(): void {
+        $a = $this->seed('tngtest_a');
+        $b = $this->seed('tngtest_b');
+        $a->close();
+
+        EntityManagerFactory::reopenIfClosed('tngtest_a');
+
+        $this->assertSame($b, EntityManagerFactory::getInstanceForPlugin('tngtest_b'));
+    }
+
+    public function testWithoutASlugTheDefaultInstanceIsReopened(): void {
+        $default = $this->seed('tngtest_a');
+        $default->close();
+
+        $this->assertTrue(EntityManagerFactory::reopenIfClosed()->isOpen());
+        $this->assertTrue(EntityManagerFactory::getInstance()->isOpen());
+    }
 }
