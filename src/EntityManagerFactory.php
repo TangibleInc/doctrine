@@ -23,6 +23,9 @@ class EntityManagerFactory {
     /** @var array<string, EntityManager> EntityManagers keyed by plugin_slug. */
     private static array $instances = [];
 
+    /** @var array<string, array<string, mixed>> Configs from registerConfig(), keyed by plugin_slug. */
+    private static array $configs = [];
+
     /** Slug of the first-seeded instance — the default for no-arg getInstance(). */
     private static ?string $defaultSlug = null;
 
@@ -166,27 +169,51 @@ class EntityManagerFactory {
     }
 
     /**
+     * Remember a plugin's configuration (incl. plugin_slug) without building
+     * its EntityManager. getInstanceForPlugin() builds it on first use, so a
+     * request that never touches the plugin's tables never pays for it: the
+     * ORM's classes, and a Redis connection when WP_REDIS_USER_SESSION_HOST
+     * is defined.
+     *
+     * A later getInstance() call for the plugin starts from this config;
+     * the keys it passes win.
+     *
+     * @param array<string, mixed> $config
+     */
+    public static function registerConfig(array $config): void {
+        $slug = $config['plugin_slug'] ?? null;
+        if (!\is_string($slug) || $slug === '') {
+            throw new \InvalidArgumentException('registerConfig() needs a plugin_slug.');
+        }
+
+        self::$configs[$slug] = $config;
+        self::$defaultSlug ??= $slug;
+    }
+
+    /**
      * Get (or lazily create) the EntityManager for a plugin, keyed by
      * `plugin_slug`. Multiple Doctrine-using plugins coexist in one WordPress
      * process, so a single shared instance would make the second plugin query
-     * the first plugin's tables. Each plugin seeds its own instance at
-     * plugins_loaded by calling this with its config (incl. plugin_slug).
+     * the first plugin's tables. Each plugin registers its config at
+     * plugins_loaded (registerConfig()), or seeds its instance by calling
+     * this with its config (incl. plugin_slug).
      *
      * A call without a plugin_slug returns the first-seeded ("default")
      * instance, preserving the single-instance behaviour for callers without
-     * plugin context, as long as at most one plugin has seeded. With two or
-     * more, which one seeded first depends on plugin load order, so the call
-     * throws instead of handing one plugin the other's tables.
+     * plugin context, as long as at most one plugin has registered or seeded.
+     * With two or more, which one came first depends on plugin load order, so
+     * the call throws instead of handing one plugin the other's tables.
      */
     public static function getInstance(array $config = []): EntityManager {
-        if (!isset($config['plugin_slug']) && \count(self::$instances) >= 2) {
-            throw new \RuntimeException(\sprintf('Ambiguous EntityManager: getInstance() was called without a plugin_slug while %d plugins have seeded one. Pass the plugin_slug, or use getInstanceForPlugin().', \count(self::$instances)));
+        $known = \count(self::$instances + self::$configs);
+        if (!isset($config['plugin_slug']) && $known >= 2) {
+            throw new \RuntimeException(\sprintf('Ambiguous EntityManager: getInstance() was called without a plugin_slug while %d plugins have registered one. Pass the plugin_slug, or use getInstanceForPlugin().', $known));
         }
 
         $slug = $config['plugin_slug'] ?? self::$defaultSlug ?? 'tangible';
 
         if (!isset(self::$instances[$slug])) {
-            self::$instances[$slug] = self::create($config);
+            self::$instances[$slug] = self::create(array_merge(self::$configs[$slug] ?? [], $config));
             self::$defaultSlug ??= $slug;
         }
 
@@ -204,14 +231,19 @@ class EntityManagerFactory {
             return self::$instances[$plugin_slug];
         }
 
-        // Not seeded under this slug. With two or more EntityManagers active,
-        // the slug is genuinely wrong and guessing would query another plugin's
-        // tables — fail loudly. With zero or one seeded there is no ambiguity:
-        // a single-Doctrine-plugin runtime, the container smoke test (seeds
-        // none, never queries), or integration tests that seed under a *_test
-        // slug. Fall back to the default/lazy instance.
-        if (\count(self::$instances) >= 2) {
-            throw new \RuntimeException(\sprintf('No EntityManager seeded for plugin "%s" while %d are active; refusing to guess. Ensure the plugin seeds its EntityManager (EntityManagerFactory::getInstance with plugin_slug) on plugins_loaded.', $plugin_slug, \count(self::$instances)));
+        if (isset(self::$configs[$plugin_slug])) {
+            return self::getInstance(['plugin_slug' => $plugin_slug]);
+        }
+
+        // Neither seeded nor registered under this slug. With two or more
+        // plugins known, the slug is genuinely wrong and guessing would query
+        // another plugin's tables — fail loudly. With zero or one there is no
+        // ambiguity: a single-Doctrine-plugin runtime, the container smoke
+        // test (seeds none, never queries), or integration tests that seed
+        // under a *_test slug. Fall back to the default/lazy instance.
+        $known = \count(self::$instances + self::$configs);
+        if ($known >= 2) {
+            throw new \RuntimeException(\sprintf('No EntityManager registered for plugin "%s" while %d are; refusing to guess. Ensure the plugin registers its config (EntityManagerFactory::registerConfig with plugin_slug) on plugins_loaded.', $plugin_slug, $known));
         }
 
         return self::getInstance();
@@ -428,8 +460,10 @@ class EntityManagerFactory {
         ];
     }
 
+    /** Forget every EntityManager and every registered config. */
     public static function reset(): void {
         self::$instances = [];
+        self::$configs = [];
         self::$defaultSlug = null;
     }
 
@@ -441,12 +475,14 @@ class EntityManagerFactory {
      * re-seeded was then served to the other plugin by the
      * getInstanceForPlugin() single-instance fallback, which queried the
      * wrong table prefix.
+     *
+     * The plugin's registered config is kept, so it is rebuilt from it.
      */
     public static function resetForPlugin(string $plugin_slug): void {
         unset(self::$instances[$plugin_slug]);
 
-        if (self::$defaultSlug === $plugin_slug) {
-            self::$defaultSlug = array_key_first(self::$instances);
+        if (self::$defaultSlug === $plugin_slug && !isset(self::$configs[$plugin_slug])) {
+            self::$defaultSlug = array_key_first(self::$instances + self::$configs);
         }
     }
 

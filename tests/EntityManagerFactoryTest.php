@@ -6,6 +6,7 @@ namespace Tangible\Doctrine\Tests;
 
 use PHPUnit\Framework\TestCase;
 use Tangible\Doctrine\EntityManagerFactory;
+use Tangible\Doctrine\Tests\Fixtures\Entity\TagEntity;
 
 /**
  * Registry semantics for multi-plugin EntityManager coexistence. Pure
@@ -142,7 +143,7 @@ final class EntityManagerFactoryTest extends TestCase {
         $this->seed('tngtest_b');
 
         $this->expectException(\RuntimeException::class);
-        $this->expectExceptionMessage('Ambiguous EntityManager: getInstance() was called without a plugin_slug while 2 plugins have seeded one.');
+        $this->expectExceptionMessage('Ambiguous EntityManager: getInstance() was called without a plugin_slug while 2 plugins have registered one.');
 
         EntityManagerFactory::getInstance();
     }
@@ -152,5 +153,95 @@ final class EntityManagerFactoryTest extends TestCase {
         $b = $this->seed('tngtest_b');
 
         $this->assertSame($b, EntityManagerFactory::getInstance(['plugin_slug' => 'tngtest_b']));
+    }
+
+    public function testRegisteringAConfigBuildsNothing(): void {
+        EntityManagerFactory::registerConfig($this->config('tngtest_a'));
+
+        $this->assertSame([], (new \ReflectionClass(EntityManagerFactory::class))->getStaticPropertyValue('instances'));
+    }
+
+    public function testARegisteredPluginsEntityManagerIsBuiltFromItsConfigOnFirstUse(): void {
+        EntityManagerFactory::registerConfig($this->config('tngtest_a'));
+
+        $em = EntityManagerFactory::getInstanceForPlugin('tngtest_a');
+
+        $this->assertSame('wp_tngtest_a_tag_entity', $em->getConfiguration()->getNamingStrategy()->classToTableName(TagEntity::class));
+        $this->assertSame($em, EntityManagerFactory::getInstanceForPlugin('tngtest_a'), 'built once');
+    }
+
+    /** The migration hooks pass a narrower config than the plugin registered. */
+    public function testAConfigPassedLaterFillsInFromTheRegisteredOne(): void {
+        EntityManagerFactory::registerConfig(array_merge($this->config('tngtest_a'), ['proxy_dir' => sys_get_temp_dir().'/tngtest-registered-proxies']));
+
+        $em = EntityManagerFactory::getInstance(['plugin_slug' => 'tngtest_a', 'table_prefix' => 'wp_2_']);
+
+        $this->assertSame(sys_get_temp_dir().'/tngtest-registered-proxies', $em->getConfiguration()->getProxyDir());
+        $this->assertSame('wp_2_tngtest_a_tag_entity', $em->getConfiguration()->getNamingStrategy()->classToTableName(TagEntity::class));
+    }
+
+    public function testWithoutASlugTwoRegisteredPluginsAreAmbiguousBeforeEitherIsBuilt(): void {
+        EntityManagerFactory::registerConfig($this->config('tngtest_a'));
+        EntityManagerFactory::registerConfig($this->config('tngtest_b'));
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('while 2 plugins have registered one');
+
+        EntityManagerFactory::getInstance();
+    }
+
+    public function testAnUnknownSlugIsRefusedWhileTwoPluginsAreRegistered(): void {
+        EntityManagerFactory::registerConfig($this->config('tngtest_a'));
+        EntityManagerFactory::registerConfig($this->config('tngtest_b'));
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('No EntityManager registered for plugin "tngtest_c" while 2 are; refusing to guess.');
+
+        EntityManagerFactory::getInstanceForPlugin('tngtest_c');
+    }
+
+    public function testWithOnePluginRegisteredTheSlugLessCallBuildsThatPlugin(): void {
+        EntityManagerFactory::registerConfig($this->config('tngtest_a'));
+
+        $this->assertSame(EntityManagerFactory::getInstanceForPlugin('tngtest_a'), EntityManagerFactory::getInstance());
+    }
+
+    public function testAnEvictedPluginIsRebuiltFromItsRegisteredConfig(): void {
+        EntityManagerFactory::registerConfig($this->config('tngtest_a'));
+        $evicted = EntityManagerFactory::getInstanceForPlugin('tngtest_a');
+
+        EntityManagerFactory::resetForPlugin('tngtest_a');
+        $rebuilt = EntityManagerFactory::getInstanceForPlugin('tngtest_a');
+
+        $this->assertNotSame($evicted, $rebuilt);
+        $this->assertSame('wp_tngtest_a_tag_entity', $rebuilt->getConfiguration()->getNamingStrategy()->classToTableName(TagEntity::class));
+        $this->assertSame($rebuilt, EntityManagerFactory::getInstance(), 'still the default');
+    }
+
+    public function testAConfigWithoutASlugCannotBeRegistered(): void {
+        $this->expectException(\InvalidArgumentException::class);
+
+        EntityManagerFactory::registerConfig(['table_prefix' => 'wp_']);
+    }
+
+    public function testResetForgetsRegisteredConfigs(): void {
+        EntityManagerFactory::registerConfig($this->config('tngtest_a'));
+        EntityManagerFactory::registerConfig($this->config('tngtest_b'));
+
+        EntityManagerFactory::reset();
+        EntityManagerFactory::registerConfig($this->config('tngtest_c'));
+
+        $this->assertSame(EntityManagerFactory::getInstanceForPlugin('tngtest_c'), EntityManagerFactory::getInstance(), 'one plugin known, no ambiguity');
+    }
+
+    /** @return array<string, mixed> */
+    private function config(string $slug): array {
+        return [
+            'plugin_slug' => $slug,
+            'entity_paths' => [__DIR__.'/Fixtures'],
+            'proxy_dir' => sys_get_temp_dir().'/tangible-doctrine-test-proxies',
+            'table_prefix' => 'wp_',
+            'auto_create_database' => false,
+        ];
     }
 }
