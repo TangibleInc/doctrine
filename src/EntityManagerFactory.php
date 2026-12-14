@@ -172,10 +172,17 @@ class EntityManagerFactory {
      * the first plugin's tables. Each plugin seeds its own instance at
      * plugins_loaded by calling this with its config (incl. plugin_slug).
      *
-     * A no-arg call returns the first-seeded ("default") instance, preserving
-     * the previous single-instance behaviour for callers without plugin context.
+     * A call without a plugin_slug returns the first-seeded ("default")
+     * instance, preserving the single-instance behaviour for callers without
+     * plugin context, as long as at most one plugin has seeded. With two or
+     * more, which one seeded first depends on plugin load order, so the call
+     * throws instead of handing one plugin the other's tables.
      */
     public static function getInstance(array $config = []): EntityManager {
+        if (!isset($config['plugin_slug']) && \count(self::$instances) >= 2) {
+            throw new \RuntimeException(\sprintf('Ambiguous EntityManager: getInstance() was called without a plugin_slug while %d plugins have seeded one. Pass the plugin_slug, or use getInstanceForPlugin().', \count(self::$instances)));
+        }
+
         $slug = $config['plugin_slug'] ?? self::$defaultSlug ?? 'tangible';
 
         if (!isset(self::$instances[$slug])) {

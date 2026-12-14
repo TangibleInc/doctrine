@@ -132,4 +132,25 @@ final class EntityManagerFactoryTest extends TestCase {
         $this->assertTrue(EntityManagerFactory::reopenIfClosed()->isOpen());
         $this->assertTrue(EntityManagerFactory::getInstance()->isOpen());
     }
+
+    /**
+     * Which plugin seeds first depends on load order, so with two seeded a
+     * slug-less call would hand one plugin the other's tables.
+     */
+    public function testWithoutASlugTwoSeededInstancesAreAmbiguous(): void {
+        $this->seed('tngtest_a');
+        $this->seed('tngtest_b');
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Ambiguous EntityManager: getInstance() was called without a plugin_slug while 2 plugins have seeded one.');
+
+        EntityManagerFactory::getInstance();
+    }
+
+    public function testWithASlugTwoSeededInstancesStillResolve(): void {
+        $this->seed('tngtest_a');
+        $b = $this->seed('tngtest_b');
+
+        $this->assertSame($b, EntityManagerFactory::getInstance(['plugin_slug' => 'tngtest_b']));
+    }
 }
