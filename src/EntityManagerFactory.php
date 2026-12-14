@@ -246,6 +246,23 @@ class EntityManagerFactory {
         return $reopened;
     }
 
+    /**
+     * Empty the identity map of every EntityManager built so far, closed ones
+     * included (clearing one is harmless).
+     *
+     * A process that runs one job after another (Action Scheduler's queue
+     * runner) keeps each plugin's EntityManager, and with it every entity an
+     * earlier job loaded. A later find() returns that copy without reading
+     * the row again, even with a pessimistic lock, which locks the row but
+     * keeps the stale fields. Call this between jobs, never inside one: an
+     * entity loaded before the call is no longer managed after it.
+     */
+    public static function clearInstances(): void {
+        foreach (self::$instances as $em) {
+            $em->clear();
+        }
+    }
+
     public static function getSerializer(): Serializer {
         if (self::$serializer === null) {
             $encoders = [new JsonEncoder()];
