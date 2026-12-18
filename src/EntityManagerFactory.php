@@ -14,7 +14,6 @@ use Doctrine\DBAL\DriverManager;
 use Doctrine\ORM\EntityManager;
 use Doctrine\ORM\ORMSetup;
 use Doctrine\ORM\Proxy\ProxyFactory;
-use Symfony\Component\Cache\Adapter\RedisAdapter;
 use Symfony\Component\Serializer\Encoder\JsonEncoder;
 use Symfony\Component\Serializer\Normalizer\ArrayDenormalizer;
 use Symfony\Component\Serializer\Serializer;
@@ -68,14 +67,9 @@ class EntityManagerFactory {
         // Set proxy directory - use a writable location
         $proxyDir = $config['proxy_dir'] ?? self::resolveProxyDir($plugin_slug);
 
-        $cache = null;
-        if (\defined('WP_REDIS_USER_SESSION_HOST') && \extension_loaded('redis')) {
-            $redis = new \Redis();
-            $redis->connect((string) WP_REDIS_USER_SESSION_HOST);
-
-            $redis_namespace = $config['redis_namespace'] ?? 'dc2_'.$plugin_slug;
-            $cache = new RedisAdapter($redis, $redis_namespace);
-        }
+        // Metadata, query and result cache, namespaced by cache_version and
+        // table prefix so it never serves another release's or site's entries.
+        $cache = MetadataCachePool::create($config, (bool) $isDevMode);
 
         $mappingType = $config['mapping_type'] ?? 'attribute';
 
@@ -487,26 +481,24 @@ class EntityManagerFactory {
     }
 
     /**
-     * Clear the Doctrine metadata cache.
+     * Clear a plugin's Doctrine cache (metadata, queries) in its current
+     * namespace, and evict its EntityManager.
      *
-     * Should be called on plugin version updates before creating a new
-     * EntityManager, so that stale entity mappings don't cause errors.
+     * Updates need no call: the namespace carries the plugin's cache_version,
+     * see MetadataCachePool. This is for code that changed under the same
+     * version, on a site that is not in dev mode. The registered config
+     * supplies what $config leaves out.
+     *
+     * @param array<string, mixed> $config
      */
     public static function clearMetadataCache(array $config = []): void {
         $plugin_slug = $config['plugin_slug'] ?? 'tangible';
 
-        if (\defined('WP_REDIS_USER_SESSION_HOST') && \extension_loaded('redis')) {
-            try {
-                $redis = new \Redis();
-                $redis->connect((string) WP_REDIS_USER_SESSION_HOST);
-
-                $redis_namespace = $config['redis_namespace'] ?? 'dc2_'.$plugin_slug;
-                $cache = new RedisAdapter($redis, $redis_namespace);
-                $cache->clear();
-            } catch (\Exception $e) {
-                if (\function_exists('error_log')) {
-                    error_log('[Tangible\\Doctrine] Could not clear metadata cache: '.$e->getMessage());
-                }
+        try {
+            MetadataCachePool::clear(array_merge(self::$configs[$plugin_slug] ?? [], $config));
+        } catch (\Throwable $e) {
+            if (\function_exists('error_log')) {
+                error_log('[Tangible\\Doctrine] Could not clear metadata cache: '.$e->getMessage());
             }
         }
 

@@ -115,24 +115,20 @@ function register_migration_hooks(
     });
 
     // Run on version update
-    add_action('plugins_loaded', static function () use ($pluginSlug, $entityPaths, $version, $runMigrations, $shouldRunMigrations): void {
+    // Doctrine's caches need no clearing here: their namespace carries the
+    // plugin version (see MetadataCachePool).
+    add_action('plugins_loaded', static function () use ($pluginSlug, $version, $runMigrations, $shouldRunMigrations): void {
         $storedVersion = get_option($pluginSlug.'_version');
 
-        // Checked here as well so a held-back site does not evict its
-        // EntityManager on every request.
+        // Checked here as well so a held-back site does not take the upgrade
+        // lock on every request.
         if (version_compare($version, $storedVersion ?: '0.0.0', 'gt') && $shouldRunMigrations()) {
-            with_upgrade_lock($pluginSlug, static function () use ($pluginSlug, $entityPaths, $version, $runMigrations): array {
+            with_upgrade_lock($pluginSlug, static function () use ($pluginSlug, $version, $runMigrations): array {
                 // Another request may have finished the upgrade after this
                 // one read the version above.
                 if (!version_compare($version, stored_version($pluginSlug) ?: '0.0.0', 'gt')) {
                     return [];
                 }
-
-                // Clear stale metadata cache before running migrations
-                EntityManagerFactory::clearMetadataCache([
-                    'entity_paths' => $entityPaths,
-                    'plugin_slug' => $pluginSlug,
-                ]);
 
                 return $runMigrations();
             });

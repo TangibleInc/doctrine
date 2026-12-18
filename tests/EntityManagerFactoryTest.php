@@ -5,7 +5,11 @@ declare(strict_types=1);
 namespace Tangible\Doctrine\Tests;
 
 use PHPUnit\Framework\TestCase;
+use Psr\Cache\CacheItemPoolInterface;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
+use Symfony\Component\Cache\Adapter\ProxyAdapter;
 use Tangible\Doctrine\EntityManagerFactory;
+use Tangible\Doctrine\MetadataCachePool;
 use Tangible\Doctrine\Tests\Fixtures\Entity\TagEntity;
 
 /**
@@ -232,6 +236,34 @@ final class EntityManagerFactoryTest extends TestCase {
         EntityManagerFactory::registerConfig($this->config('tngtest_c'));
 
         $this->assertSame(EntityManagerFactory::getInstanceForPlugin('tngtest_c'), EntityManagerFactory::getInstance(), 'one plugin known, no ambiguity');
+    }
+
+    /**
+     * Metadata holds the full table name, site prefix included. Two sites on
+     * one Redis (or the subsites of a multisite) once shared a namespace, so
+     * the second site read the first one's table names.
+     */
+    public function testSitesSharingACacheServerEachGetTheirOwnTableNames(): void {
+        $server = new ArrayAdapter();
+        MetadataCachePool::useBackends([
+            'Redis' => static fn (string $namespace, int $lifetime): CacheItemPoolInterface => new ProxyAdapter($server, $namespace, $lifetime),
+        ]);
+
+        try {
+            $site = fn (string $prefix): \Doctrine\ORM\EntityManager => EntityManagerFactory::create(array_merge($this->config('tngtest_a'), [
+                'table_prefix' => $prefix,
+                'cache_version' => '1.0.0',
+                'dev_mode' => false,
+            ]));
+
+            $this->assertSame('wp_tngtest_a_tag_entity', $site('wp_')->getClassMetadata(TagEntity::class)->getTableName());
+            $this->assertNotSame([], $server->getValues(), 'the first site cached its metadata on the shared server');
+
+            $this->assertSame('wp_2_tngtest_a_tag_entity', $site('wp_2_')->getClassMetadata(TagEntity::class)->getTableName());
+            $this->assertSame('wp_tngtest_a_tag_entity', $site('wp_')->getClassMetadata(TagEntity::class)->getTableName(), 'read back from the cache');
+        } finally {
+            MetadataCachePool::useBackends(null);
+        }
     }
 
     /** @return array<string, mixed> */
