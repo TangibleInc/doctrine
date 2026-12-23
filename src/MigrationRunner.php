@@ -204,12 +204,47 @@ class MigrationRunner {
                 $replayPlan = $planCalculator->getPlanForVersions([$version], Direction::UP);
                 $this->applyPlanIdempotently($replayPlan);
                 $this->markMigrationAsExecuted($metadataStorage, $version);
+            } finally {
+                $this->endLeakedTransaction($version);
             }
 
             ++$migrationsExecuted;
         }
 
         return $migrationsExecuted;
+    }
+
+    /**
+     * Bring DBAL back in line with the server after a migration that ran DDL
+     * inside a transaction.
+     *
+     * MySQL commits the open transaction before every DDL statement. A
+     * transactional migration (isTransactional() is true unless overridden)
+     * opens one, the server ends it at the first DDL statement, and Doctrine
+     * Migrations, finding nothing to commit or roll back, skips the commit.
+     * DBAL's nesting level stays raised on the connection, which the plugin's
+     * EntityManager keeps using: the next transaction is taken for a nested
+     * one, its savepoint is set outside any transaction, and its release
+     * fails. Closing the connection resets the level; DBAL reconnects on the
+     * next query. The check only fires when DBAL counts a transaction the
+     * server does not have, so it never ends a real one.
+     */
+    private function endLeakedTransaction(Version $version): void {
+        $connection = $this->entityManager->getConnection();
+        if (!$connection->isTransactionActive()) {
+            return;
+        }
+
+        $native = $connection->getNativeConnection();
+        if (!$native instanceof \PDO || $native->inTransaction()) {
+            return;
+        }
+
+        $this->logError(\sprintf(
+            'Migration %s ran DDL inside a transaction, which MySQL commits implicitly; reconnecting. Make it non-transactional: isTransactional() returning false, or transactional => false in the migrations config for new ones.',
+            (string) $version,
+        ));
+        $connection->close();
     }
 
     /**

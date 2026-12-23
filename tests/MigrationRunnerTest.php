@@ -204,6 +204,37 @@ final class MigrationRunnerTest extends TestCase {
         self::assertSame(1, $recorded, 'the migration is recorded as executed exactly once');
     }
 
+    /**
+     * The fixture migration is transactional and pure DDL. MySQL ends its
+     * transaction at the first CREATE TABLE, Doctrine Migrations skips the
+     * commit, and DBAL used to keep counting the transaction on the shared
+     * connection: the next transaction set a savepoint outside any
+     * transaction and failed with "SAVEPOINT DOCTRINE_2 does not exist".
+     */
+    public function testATransactionAfterATransactionalDdlMigrationSucceeds(): void {
+        \assert($this->em !== null);
+        $log = tempnam(sys_get_temp_dir(), 'tngtest-log');
+        $previousLog = ini_set('error_log', (string) $log);
+
+        try {
+            $result = $this->makeRunner()->runPendingMigrations();
+        } finally {
+            ini_set('error_log', (string) $previousLog);
+        }
+
+        self::assertTrue($result['success']);
+        self::assertTrue($this->tableExists('wp_tngtest_replay_b'), 'the migration ran');
+        self::assertSame(0, $this->em->getConnection()->getTransactionNestingLevel(), 'no transaction left counted');
+
+        $this->em->wrapInTransaction(fn () => $this->em->getConnection()->executeQuery('SELECT 1'));
+        self::assertSame(0, $this->em->getConnection()->getTransactionNestingLevel());
+
+        $logged = (string) file_get_contents((string) $log);
+        unlink((string) $log);
+        self::assertStringContainsString('Version29990101000000 ran DDL inside a transaction', $logged);
+        self::assertStringContainsString('isTransactional() returning false', $logged);
+    }
+
     private function makeRunner(): MigrationRunner {
         \assert($this->em !== null);
 
