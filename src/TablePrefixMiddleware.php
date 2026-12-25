@@ -6,10 +6,11 @@ namespace Tangible\Doctrine;
 
 use Doctrine\DBAL\Driver as DriverInterface;
 use Doctrine\DBAL\Driver\Connection as ConnectionInterface;
+use Doctrine\DBAL\Driver\Middleware\AbstractConnectionMiddleware;
+use Doctrine\DBAL\Driver\Middleware\AbstractDriverMiddleware;
 use Doctrine\DBAL\Driver\Middleware as MiddlewareInterface;
 use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\Driver\Statement as StatementInterface;
-use Doctrine\DBAL\ParameterType;
 
 /**
  * DBAL middleware that rewrites SQL table references from bare plugin prefix
@@ -49,12 +50,13 @@ class TablePrefixMiddleware implements MiddlewareInterface {
 /**
  * @internal
  */
-class TablePrefixDriver implements DriverInterface {
+class TablePrefixDriver extends AbstractDriverMiddleware {
     public function __construct(
         private DriverInterface $driver,
         private string $pattern,
         private string $fullPrefix,
     ) {
+        parent::__construct($driver);
     }
 
     public function connect(#[\SensitiveParameter] array $params): ConnectionInterface {
@@ -64,33 +66,18 @@ class TablePrefixDriver implements DriverInterface {
             $this->fullPrefix,
         );
     }
-
-    public function getDatabasePlatform(): \Doctrine\DBAL\Platforms\AbstractPlatform {
-        return $this->driver->getDatabasePlatform();
-    }
-
-    /** @suppress PhanDeprecatedFunction */
-    public function getSchemaManager(
-        \Doctrine\DBAL\Connection $connection,
-        \Doctrine\DBAL\Platforms\AbstractPlatform $platform
-    ): \Doctrine\DBAL\Schema\AbstractSchemaManager {
-        return $this->driver->getSchemaManager($connection, $platform);
-    }
-
-    public function getExceptionConverter(): DriverInterface\API\ExceptionConverter {
-        return $this->driver->getExceptionConverter();
-    }
 }
 
 /**
  * @internal
  */
-class TablePrefixConnection implements ConnectionInterface {
+class TablePrefixConnection extends AbstractConnectionMiddleware {
     public function __construct(
         private ConnectionInterface $connection,
         private string $pattern,
         private string $fullPrefix,
     ) {
+        parent::__construct($connection);
     }
 
     public function prepare(string $sql): StatementInterface {
@@ -103,30 +90,6 @@ class TablePrefixConnection implements ConnectionInterface {
 
     public function exec(string $sql): int {
         return $this->connection->exec($this->rewrite($sql));
-    }
-
-    public function lastInsertId($name = null) {
-        return $this->connection->lastInsertId($name);
-    }
-
-    public function beginTransaction(): bool {
-        return $this->connection->beginTransaction();
-    }
-
-    public function commit(): bool {
-        return $this->connection->commit();
-    }
-
-    public function rollBack(): bool {
-        return $this->connection->rollBack();
-    }
-
-    public function getNativeConnection(): mixed {
-        return $this->connection->getNativeConnection();
-    }
-
-    public function quote($value, $type = ParameterType::STRING) {
-        return $this->connection->quote($value, $type);
     }
 
     private function rewrite(string $sql): string {

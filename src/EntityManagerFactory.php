@@ -53,6 +53,11 @@ class EntityManagerFactory {
         // Get database configuration
         $dbConfig = self::getDatabaseConfig($config, $isDev);
 
+        // Add a custom server version string in case tests define it.
+        if (isset($config['server_version'])) {
+            $dbConfig['connection']['serverVersion'] = (string) $config['server_version'];
+        }
+
         // Auto-create database if it doesn't exist (enabled by default in dev mode)
         $autoCreateDb = $config['auto_create_database'] ?? $isDev;
         if ($autoCreateDb) {

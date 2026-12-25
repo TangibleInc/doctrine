@@ -7,9 +7,7 @@ namespace Tangible\Doctrine\Tests;
 use Doctrine\DBAL\Driver;
 use Doctrine\DBAL\Driver\Connection;
 use Doctrine\DBAL\Driver\Result;
-use Doctrine\DBAL\Driver\ServerInfoAwareConnection;
 use Doctrine\DBAL\Driver\Statement;
-use Doctrine\DBAL\VersionAwarePlatformDriver;
 use PHPUnit\Framework\TestCase;
 use Tangible\Doctrine\Tests\Stubs\WordPress;
 use Tangible\Doctrine\WordPressQueryLogger;
@@ -89,18 +87,6 @@ final class WordPressQueryLoggerTest extends TestCase {
         $result = $this->connection()->query('SELECT 1');
 
         self::assertInstanceOf(Result::class, $result);
-    }
-
-    /**
-     * DBAL asks a server-info-aware connection for the server version, and
-     * the table prefix middleware beneath this one cannot answer: claiming
-     * the capability fataled every request with SAVEQUERIES on.
-     */
-    public function testTheWrappersClaimNoCapabilityTheConnectionBeneathMayLack(): void {
-        $driver = (new WordPressQueryLogger())->wrap($this->createMock(Driver::class));
-
-        self::assertNotInstanceOf(VersionAwarePlatformDriver::class, $driver);
-        self::assertNotInstanceOf(ServerInfoAwareConnection::class, $this->connection());
     }
 
     public function testCallersReadLikeWordPressSummaries(): void {

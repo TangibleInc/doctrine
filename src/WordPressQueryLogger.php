@@ -4,16 +4,14 @@ declare(strict_types=1);
 
 namespace Tangible\Doctrine;
 
-use Doctrine\DBAL\Connection;
-use Doctrine\DBAL\Driver\API\ExceptionConverter;
 use Doctrine\DBAL\Driver as DriverInterface;
 use Doctrine\DBAL\Driver\Connection as ConnectionInterface;
+use Doctrine\DBAL\Driver\Middleware\AbstractConnectionMiddleware;
+use Doctrine\DBAL\Driver\Middleware\AbstractDriverMiddleware;
 use Doctrine\DBAL\Driver\Middleware\AbstractStatementMiddleware;
 use Doctrine\DBAL\Driver\Middleware as MiddlewareInterface;
 use Doctrine\DBAL\Driver\Result;
 use Doctrine\DBAL\Driver\Statement as StatementInterface;
-use Doctrine\DBAL\ParameterType;
-use Doctrine\DBAL\Platforms\AbstractPlatform;
 
 /**
  * Logs every Doctrine query to $wpdb->queries, where Query Monitor and other
@@ -26,19 +24,14 @@ use Doctrine\DBAL\Platforms\AbstractPlatform;
  * views group Doctrine queries with the plugin code that made them.
  */
 class WordPressQueryLogger implements MiddlewareInterface {
-    // The driver and connection forward by hand rather than extending DBAL's
-    // abstract middlewares: those declare themselves version- and
-    // server-info-aware, which turns on DBAL's server version detection, and
-    // the connection beneath this one (TablePrefixConnection) cannot answer
-    // it, so the abstract connection throws.
-    public function wrap(DriverInterface $driver): DriverInterface {
-        return new class($driver) implements DriverInterface {
-            public function __construct(private readonly DriverInterface $driver) {
-            }
-
-            public function connect(#[\SensitiveParameter] array $params): ConnectionInterface {
-                return new class($this->driver->connect($params)) implements ConnectionInterface {
+    // The driver and connection extend DBAL's abstract middlewares so that the server
+    // version properly reaches DBAL..
+    public function wrap(DriverInterface $driver): AbstractDriverMiddleware {
+        return new class($driver) extends AbstractDriverMiddleware {
+            public function connect(#[\SensitiveParameter] array $params): AbstractConnectionMiddleware {
+                return new class(parent::connect($params)) extends AbstractConnectionMiddleware {
                     public function __construct(private readonly ConnectionInterface $connection) {
+                        parent::__construct($connection);
                     }
 
                     public function prepare(string $sql): StatementInterface {
@@ -60,43 +53,7 @@ class WordPressQueryLogger implements MiddlewareInterface {
                     public function exec(string $sql): int {
                         return WordPressQueryLogger::timed($sql, fn () => $this->connection->exec($sql));
                     }
-
-                    public function quote($value, $type = ParameterType::STRING) {
-                        return $this->connection->quote($value, $type);
-                    }
-
-                    public function lastInsertId($name = null) {
-                        return $this->connection->lastInsertId($name);
-                    }
-
-                    public function beginTransaction(): bool {
-                        return $this->connection->beginTransaction();
-                    }
-
-                    public function commit(): bool {
-                        return $this->connection->commit();
-                    }
-
-                    public function rollBack(): bool {
-                        return $this->connection->rollBack();
-                    }
-
-                    public function getNativeConnection(): mixed {
-                        return $this->connection->getNativeConnection();
-                    }
                 };
-            }
-
-            public function getDatabasePlatform() {
-                return $this->driver->getDatabasePlatform();
-            }
-
-            public function getSchemaManager(Connection $conn, AbstractPlatform $platform) {
-                return $this->driver->getSchemaManager($conn, $platform);
-            }
-
-            public function getExceptionConverter(): ExceptionConverter {
-                return $this->driver->getExceptionConverter();
             }
         };
     }

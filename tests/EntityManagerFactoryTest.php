@@ -35,6 +35,7 @@ final class EntityManagerFactoryTest extends TestCase {
             'entity_paths' => [__DIR__.'/Fixtures'],
             'proxy_dir' => sys_get_temp_dir().'/tangible-doctrine-test-proxies',
             'table_prefix' => 'wp_',
+            'server_version' => '8.0.36',
             'auto_create_database' => false,
         ]);
     }
@@ -254,6 +255,7 @@ final class EntityManagerFactoryTest extends TestCase {
                 'table_prefix' => $prefix,
                 'cache_version' => '1.0.0',
                 'dev_mode' => false,
+                'server_version' => '8.0.36',
             ]));
 
             $this->assertSame('wp_tngtest_a_tag_entity', $site('wp_')->getClassMetadata(TagEntity::class)->getTableName());

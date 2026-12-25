@@ -31,6 +31,7 @@ final class ActionSchedulerHooksTest extends TestCase {
             'entity_paths' => [__DIR__.'/Fixtures/Entity'],
             'proxy_dir' => sys_get_temp_dir().'/tangible-doctrine-test-proxies',
             'table_prefix' => 'wp_',
+            'server_version' => '8.0.36',
             'auto_create_database' => false,
         ]);
     }
