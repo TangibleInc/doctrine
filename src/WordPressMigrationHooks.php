@@ -4,23 +4,18 @@ declare(strict_types=1);
 
 namespace Tangible\Doctrine;
 
+use Doctrine\ORM\EntityManager;
+
 /**
  * Helper functions for setting up WordPress migration hooks.
  *
  * Usage in plugin main file:
  *
  * ```php
- * use Tangible\Doctrine\EntityManagerFactory;
- * use Tangible\Doctrine\MigrationRunner;
- * use function Tangible\Doctrine\register_migration_hooks;
+ * use Tangible\Doctrine\DoctrinePlugin;
  *
- * register_migration_hooks(
- *     pluginFile: __FILE__,
- *     pluginSlug: 'tangible_lms',
- *     version: TANGIBLE_LMS_VERSION,
- *     entityPaths: [__DIR__ . '/src/Infrastructure/Persistence/Doctrine/Entity'],
- *     migrationsConfigPath: __DIR__ . '/migrations.php',
- * );
+ * DoctrinePlugin::register(require __DIR__.'/doctrine.php', TANGIBLE_LMS_VERSION)
+ *     ->registerMigrationHooks(__FILE__, __DIR__.'/migrations.php', $initializers);
  * ```
  */
 
@@ -53,6 +48,9 @@ namespace Tangible\Doctrine;
  * failed. The run now holds a MySQL named lock and a request that cannot take
  * it skips the upgrade, serving with the schema it finds, as it would have
  * while the other run was under way. The lock is taken without waiting.
+ *
+ * @deprecated 0.2 Use DoctrinePlugin::register($identity, $version)->registerMigrationHooks(...):
+ *             the hooks then use the plugin's identity, excluded tables included.
  */
 function register_migration_hooks(
     string $pluginFile,
@@ -63,6 +61,45 @@ function register_migration_hooks(
     array $excludedTables = [],
     array $initializers = [],
 ): void {
+    Deprecations::report('register_migration_hooks', 'register_migration_hooks() is deprecated: register the plugin with DoctrinePlugin::register() and call registerMigrationHooks() on it, so the hooks use its identity.');
+
+    hook_migrations(
+        $pluginFile,
+        $pluginSlug,
+        $version,
+        static function () use ($pluginSlug, $entityPaths, $excludedTables): EntityManager {
+            global $wpdb;
+
+            return EntityManagerFactory::legacyInstance([
+                'entity_paths' => $entityPaths,
+                'plugin_slug' => $pluginSlug,
+                'table_prefix' => $wpdb->prefix,
+                'excluded_tables' => $excludedTables,
+            ]);
+        },
+        $migrationsConfigPath,
+        $initializers,
+    );
+}
+
+/**
+ * The hooks behind DoctrinePlugin::registerMigrationHooks() and the
+ * deprecated register_migration_hooks(): $entityManager gives the
+ * EntityManager the runs use.
+ *
+ * @param \Closure(): EntityManager $entityManager
+ * @param array<callable():void> $initializers
+ *
+ * @internal
+ */
+function hook_migrations(
+    string $pluginFile,
+    string $pluginSlug,
+    string $version,
+    \Closure $entityManager,
+    string $migrationsConfigPath,
+    array $initializers = [],
+): void {
     $shouldRunMigrations = static fn (): bool => (bool) apply_filters($pluginSlug.'_should_run_migrations', true);
 
     // Only store version once migrations succeed, so they retry on next
@@ -70,9 +107,7 @@ function register_migration_hooks(
     // version check below from re-firing on the first regular boot after
     // activation — that re-run evicted EntityManager state mid-boot for no
     // schema benefit.
-    $runMigrations = static function () use ($pluginSlug, $entityPaths, $migrationsConfigPath, $excludedTables, $initializers, $version, $shouldRunMigrations): array {
-        global $wpdb;
-
+    $runMigrations = static function () use ($pluginSlug, $entityManager, $migrationsConfigPath, $initializers, $version, $shouldRunMigrations): array {
         if (!$shouldRunMigrations()) {
             return [
                 'success' => false,
@@ -81,14 +116,7 @@ function register_migration_hooks(
             ];
         }
 
-        $em = EntityManagerFactory::getInstance([
-            'entity_paths' => $entityPaths,
-            'plugin_slug' => $pluginSlug,
-            'table_prefix' => $wpdb->prefix,
-            'excluded_tables' => $excludedTables,
-        ]);
-
-        $runner = new MigrationRunner($em, $migrationsConfigPath, $pluginSlug, $initializers);
+        $runner = new MigrationRunner($entityManager(), $migrationsConfigPath, $pluginSlug, $initializers);
 
         $result = $runner->runPendingMigrations();
 
@@ -183,6 +211,8 @@ function stored_version(string $pluginSlug): string {
 /**
  * Create a MigrationRunner instance for manual migration control.
  *
+ * @deprecated 0.2 Use DoctrinePlugin::get($slug)->migrationRunner($migrationsConfigPath, $initializers).
+ *
  * @param string $pluginSlug Plugin slug for option names and table prefixes
  * @param string[] $entityPaths Paths to Doctrine entity directories
  * @param string $migrationsConfigPath Path to migrations.php config file
@@ -198,7 +228,9 @@ function create_migration_runner(
 ): MigrationRunner {
     global $wpdb;
 
-    $em = EntityManagerFactory::getInstance([
+    Deprecations::report('create_migration_runner', 'create_migration_runner() is deprecated: use DoctrinePlugin::get($slug)->migrationRunner().');
+
+    $em = EntityManagerFactory::legacyInstance([
         'entity_paths' => $entityPaths,
         'plugin_slug' => $pluginSlug,
         'table_prefix' => $wpdb->prefix,

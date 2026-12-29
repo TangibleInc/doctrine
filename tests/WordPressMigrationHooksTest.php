@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tangible\Doctrine\Tests;
 
 use PHPUnit\Framework\TestCase;
+use Tangible\Doctrine\DoctrinePlugin;
 use Tangible\Doctrine\EntityManagerFactory;
 use Tangible\Doctrine\Tests\Stubs\FakeWpdb;
 use Tangible\Doctrine\Tests\Stubs\WordPress;
@@ -59,6 +60,28 @@ final class WordPressMigrationHooksTest extends TestCase {
 
         self::assertArrayNotHasKey(self::PLUGIN_SLUG.'_version', WordPress::$options);
         self::assertArrayNotHasKey(self::PLUGIN_SLUG, $this->seededInstances());
+    }
+
+    /**
+     * On the activation request plugins_loaded has already fired before the
+     * plugin file loads, so a registration hooked onto it never runs there.
+     * The plugin registers its identity and its hooks in one call, and the
+     * activation run uses that identity, excluded tables included: hooks that
+     * passed their own (empty) list once won over the registered one (#551).
+     */
+    public function testTheActivationRunUsesTheRegisteredIdentity(): void {
+        $this->requireDatabase();
+        $plugin = DoctrinePlugin::register(require __DIR__.'/Fixtures/doctrine.php', self::VERSION);
+        $plugin->registerMigrationHooks(__FILE__, __DIR__.'/Fixtures/migrations.php');
+
+        $result = (WordPress::$activationHooks[__FILE__])();
+
+        self::assertTrue($result['success']);
+        self::assertSame(self::VERSION, WordPress::$options[self::PLUGIN_SLUG.'_version'] ?? null);
+        $filter = EntityManagerFactory::getInstanceForPlugin(self::PLUGIN_SLUG)
+            ->getConnection()->getConfiguration()->getSchemaAssetsFilter();
+        self::assertFalse($filter('wp_tngtest_ddd_outbox'), "the run kept the identity's excluded tables");
+        self::assertSame($plugin->entityManager(), EntityManagerFactory::getInstanceForPlugin(self::PLUGIN_SLUG), "the run used the plugin's own EntityManager");
     }
 
     public function testVersionBumpRunsMigrationsAndStoresTheVersionByDefault(): void {

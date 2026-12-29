@@ -10,13 +10,13 @@
 return [
     // # Issue statistics:
     // PhanAccessMethodInternal : 5 occurrences
-    // PhanAccessClassConstantInternal : 2 occurrences
-    // PhanDeprecatedFunction : 2 occurrences
+    // PhanAccessClassConstantInternal : 3 occurrences
+    // PhanDeprecatedFunction : 1 occurrence
 
     // Currently, file_suppressions and directory_suppressions are the only supported suppressions
     'file_suppressions' => [
+        'src/EntityManagerFactory.php' => ['PhanDeprecatedFunction'],
         'src/MigrationRunner.php' => ['PhanAccessClassConstantInternal', 'PhanAccessMethodInternal'],
-        'src/WordPressQueryLogger.php' => ['PhanDeprecatedFunction'],
     ],
     // 'directory_suppressions' => ['src/directory_name' => ['PhanIssueName1', 'PhanIssueName2']] can be manually added if needed.
     // (directory_suppressions will currently be ignored by subsequent calls to --save-baseline, but may be preserved in future Phan releases)

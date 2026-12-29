@@ -39,8 +39,10 @@ final class TransactionMiddleware implements Middleware {
     /** @var \Closure(int): void */
     private readonly \Closure $pause;
 
+    private readonly DoctrinePlugin|string $plugin;
+
     /**
-     * @param string $plugin_slug whose EntityManager runs the transaction
+     * @param DoctrinePlugin|string $plugin whose EntityManager runs the transaction; a slug is deprecated
      * @param string $transactional_marker the interface a command implements to
      *                                     run in a transaction
      * @param int $max_attempts runs of a command that keeps losing deadlocks
@@ -50,11 +52,16 @@ final class TransactionMiddleware implements Middleware {
      *                                        deadlock do not collide again
      */
     public function __construct(
-        private readonly string $plugin_slug,
+        DoctrinePlugin|string $plugin,
         private readonly string $transactional_marker,
         private readonly int $max_attempts = 3,
         ?\Closure $pause = null,
     ) {
+        if (\is_string($plugin)) {
+            Deprecations::report('TransactionMiddleware-slug', 'Passing a plugin slug to TransactionMiddleware is deprecated: pass its DoctrinePlugin (the container\'s @Tangible\Doctrine\DoctrinePlugin service).');
+        }
+
+        $this->plugin = $plugin;
         $this->pause = $pause ?? static function (int $attempt): void {
             usleep(random_int(10_000, 50_000) * $attempt);
         };
@@ -68,7 +75,9 @@ final class TransactionMiddleware implements Middleware {
         }
 
         for ($attempt = 1;; ++$attempt) {
-            $em = EntityManagerFactory::getInstanceForPlugin($this->plugin_slug);
+            $em = \is_string($this->plugin)
+                ? EntityManagerFactory::getInstanceForPlugin($this->plugin)
+                : $this->plugin->entityManager();
             $outermost = $em->getConnection()->getTransactionNestingLevel() === 0;
 
             try {
@@ -76,7 +85,11 @@ final class TransactionMiddleware implements Middleware {
 
                 return;
             } catch (\Throwable $e) {
-                EntityManagerFactory::reopenIfClosed($this->plugin_slug);
+                if (\is_string($this->plugin)) {
+                    EntityManagerFactory::reopenIfClosed($this->plugin);
+                } else {
+                    $this->plugin->reopenIfClosed();
+                }
 
                 if (!$e instanceof DeadlockException || !$outermost || $attempt >= $this->max_attempts) {
                     throw $e;

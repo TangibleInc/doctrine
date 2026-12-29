@@ -25,8 +25,14 @@ class EntityManagerFactory {
     /** @var array<string, array<string, mixed>> Configs from registerConfig(), keyed by plugin_slug. */
     private static array $configs = [];
 
+    /** @var array<string, DoctrinePlugin> Plugins from DoctrinePlugin::register(), keyed by slug. */
+    private static array $plugins = [];
+
     /** Slug of the first-seeded instance — the default for no-arg getInstance(). */
     private static ?string $defaultSlug = null;
+
+    /** The plugin DoctrinePlugin::useAsDefault() named, for tests. */
+    private static ?DoctrinePlugin $defaultPlugin = null;
 
     private static ?Serializer $serializer = null;
 
@@ -46,6 +52,15 @@ class EntityManagerFactory {
         return ($config['table_prefix'] ?? '').($config['plugin_slug'] ?? 'tangible').'_';
     }
 
+    /**
+     * A separate EntityManager built from $config alone: the registry is
+     * neither read nor written. For the package itself; a plugin reaches its
+     * EntityManager through DoctrinePlugin.
+     *
+     * @internal
+     *
+     * @param array<string, mixed> $config
+     */
     public static function create(array $config = []): EntityManager {
         // Determine if we're in development mode
         $isDev = self::isDevelopmentMode($config);
@@ -53,7 +68,8 @@ class EntityManagerFactory {
         // Get database configuration
         $dbConfig = self::getDatabaseConfig($config, $isDev);
 
-        // Add a custom server version string in case tests define it.
+        // The server's version, when the caller knows it, so DBAL picks the
+        // platform without connecting.
         if (isset($config['server_version'])) {
             $dbConfig['connection']['serverVersion'] = (string) $config['server_version'];
         }
@@ -177,9 +193,13 @@ class EntityManagerFactory {
      * A later getInstance() call for the plugin starts from this config;
      * the keys it passes win.
      *
+     * @deprecated 0.2 Use DoctrinePlugin::register() with the plugin's doctrine.php.
+     *
      * @param array<string, mixed> $config
      */
     public static function registerConfig(array $config): void {
+        Deprecations::report('registerConfig', 'EntityManagerFactory::registerConfig() is deprecated: register the plugin with DoctrinePlugin::register() instead.');
+
         $slug = $config['plugin_slug'] ?? null;
         if (!\is_string($slug) || $slug === '') {
             throw new \InvalidArgumentException('registerConfig() needs a plugin_slug.');
@@ -187,6 +207,50 @@ class EntityManagerFactory {
 
         self::$configs[$slug] = $config;
         self::$defaultSlug ??= $slug;
+    }
+
+    /**
+     * Register a plugin. A second registration of the same identity at the
+     * same version returns the first; anything else under the slug throws:
+     * two identities, or two versions (two copies of the plugin loaded),
+     * would build one EntityManager for code it does not describe.
+     *
+     * @internal through DoctrinePlugin::register()
+     */
+    public static function registerPlugin(DoctrinePlugin $plugin): DoctrinePlugin {
+        $slug = $plugin->slug();
+        $registered = self::$plugins[$slug] ?? null;
+
+        if ($registered === null) {
+            return self::$plugins[$slug] = $plugin;
+        }
+
+        if (!$registered->equals($plugin)) {
+            throw new \LogicException(\sprintf('Another Doctrine identity is already registered as "%s".', $slug));
+        }
+
+        $version = $plugin->config()['cache_version'] ?? null;
+        $registeredVersion = $registered->config()['cache_version'] ?? null;
+        if ($version !== $registeredVersion) {
+            throw new \LogicException(\sprintf('"%s" is already registered at version %s, not %s.', $slug, (string) $registeredVersion, (string) $version));
+        }
+
+        return $registered;
+    }
+
+    /** @internal through DoctrinePlugin::get() */
+    public static function getPluginBySlug(string $plugin_slug): ?DoctrinePlugin {
+        return self::$plugins[$plugin_slug] ?? null;
+    }
+
+    /** @internal through DoctrinePlugin::useAsDefault() */
+    public static function setDefaultPlugin(?DoctrinePlugin $plugin): void {
+        self::$defaultPlugin = $plugin;
+    }
+
+    /** @internal for UsesDoctrine */
+    public static function getDefaultPlugin(): ?DoctrinePlugin {
+        return self::$defaultPlugin;
     }
 
     /**
@@ -202,9 +266,41 @@ class EntityManagerFactory {
      * plugin context, as long as at most one plugin has registered or seeded.
      * With two or more, which one came first depends on plugin load order, so
      * the call throws instead of handing one plugin the other's tables.
+     *
+     * @deprecated 0.2 Use DoctrinePlugin::get($slug)->entityManager(), or
+     *             DoctrinePlugin::fromFile($path)->withContext($context) outside the plugin.
+     *
+     * @param array<string, mixed> $config
      */
     public static function getInstance(array $config = []): EntityManager {
-        $known = \count(self::$instances + self::$configs);
+        if (!isset($config['plugin_slug'])) {
+            Deprecations::report('getInstance-without-slug', 'EntityManagerFactory::getInstance() without a plugin_slug is deprecated: name the plugin with DoctrinePlugin::get($slug).');
+        }
+
+        if (array_diff_key($config, ['plugin_slug' => true]) !== []) {
+            Deprecations::report('getInstance-config', 'Passing a config to EntityManagerFactory::getInstance() is deprecated: the plugin states it once, in doctrine.php, and a context sets the connection (DoctrinePlugin::withContext()).');
+        }
+
+        return self::legacyInstance($config);
+    }
+
+    /**
+     * getInstance() without its deprecation reports, for the deprecated
+     * paths that still lead there (register_migration_hooks(), the slug
+     * fallback), so one deprecated call reports once.
+     *
+     * @internal
+     *
+     * @param array<string, mixed> $config
+     */
+    public static function legacyInstance(array $config = []): EntityManager {
+        // A registered plugin's identity wins over any config passed here.
+        $requested = $config['plugin_slug'] ?? null;
+        if (\is_string($requested) && isset(self::$plugins[$requested])) {
+            return self::getInstanceForPlugin($requested);
+        }
+
+        $known = \count(self::$instances + self::$configs + self::$plugins);
         if (!isset($config['plugin_slug']) && $known >= 2) {
             throw new \RuntimeException(\sprintf('Ambiguous EntityManager: getInstance() was called without a plugin_slug while %d plugins have registered one. Pass the plugin_slug, or use getInstanceForPlugin().', $known));
         }
@@ -230,8 +326,14 @@ class EntityManagerFactory {
             return self::$instances[$plugin_slug];
         }
 
+        // A registered plugin's config is read now, so the site's table
+        // prefix is the current one.
+        if (isset(self::$plugins[$plugin_slug])) {
+            return self::$instances[$plugin_slug] = self::create(self::$plugins[$plugin_slug]->config());
+        }
+
         if (isset(self::$configs[$plugin_slug])) {
-            return self::getInstance(['plugin_slug' => $plugin_slug]);
+            return self::legacyInstance(['plugin_slug' => $plugin_slug]);
         }
 
         // Neither seeded nor registered under this slug. With two or more
@@ -240,9 +342,9 @@ class EntityManagerFactory {
         // ambiguity: a single-Doctrine-plugin runtime, the container smoke
         // test (seeds none, never queries), or integration tests that seed
         // under a *_test slug. Fall back to the default/lazy instance.
-        $known = \count(self::$instances + self::$configs);
+        $known = \count(self::$instances + self::$configs + self::$plugins);
         if ($known >= 2) {
-            throw new \RuntimeException(\sprintf('No EntityManager registered for plugin "%s" while %d are; refusing to guess. Ensure the plugin registers its config (EntityManagerFactory::registerConfig with plugin_slug) on plugins_loaded.', $plugin_slug, $known));
+            throw new \RuntimeException(\sprintf('No EntityManager registered for plugin "%s" while %d are; refusing to guess. Ensure the plugin registers itself with DoctrinePlugin::register() when it loads.', $plugin_slug, $known));
         }
 
         return self::getInstance();
@@ -263,7 +365,11 @@ class EntityManagerFactory {
      * that falls back to the default instance reopens that one.
      */
     public static function reopenIfClosed(?string $plugin_slug = null): EntityManager {
-        $current = $plugin_slug !== null ? self::getInstanceForPlugin($plugin_slug) : self::getInstance();
+        if ($plugin_slug === null) {
+            Deprecations::report('reopenIfClosed-without-slug', 'EntityManagerFactory::reopenIfClosed() without a plugin_slug is deprecated: use DoctrinePlugin::get($slug)->reopenIfClosed().');
+        }
+
+        $current = $plugin_slug !== null ? self::getInstanceForPlugin($plugin_slug) : self::legacyInstance();
         if ($current->isOpen()) {
             return $current;
         }
@@ -327,6 +433,16 @@ class EntityManagerFactory {
     }
 
     private static function getDatabaseConfig(array $config, bool $isDev): array {
+        // A context's connection (DoctrinePlugin::withContext()), whatever
+        // the dev mode.
+        if (isset($config['connection'])) {
+            return [
+                'connection' => $config['connection'],
+                'dev_mode' => $isDev,
+            ];
+        }
+
+        // The deprecated dev_connection is read in dev mode only.
         if ($isDev && isset($config['dev_connection'])) {
             // Use development database configuration
             return [
@@ -463,7 +579,9 @@ class EntityManagerFactory {
     public static function reset(): void {
         self::$instances = [];
         self::$configs = [];
+        self::$plugins = [];
         self::$defaultSlug = null;
+        self::$defaultPlugin = null;
     }
 
     /**
@@ -498,9 +616,10 @@ class EntityManagerFactory {
      */
     public static function clearMetadataCache(array $config = []): void {
         $plugin_slug = $config['plugin_slug'] ?? 'tangible';
+        $registered = isset(self::$plugins[$plugin_slug]) ? self::$plugins[$plugin_slug]->config() : (self::$configs[$plugin_slug] ?? []);
 
         try {
-            MetadataCachePool::clear(array_merge(self::$configs[$plugin_slug] ?? [], $config));
+            MetadataCachePool::clear(array_merge($registered, $config));
         } catch (\Throwable $e) {
             if (\function_exists('error_log')) {
                 error_log('[Tangible\\Doctrine] Could not clear metadata cache: '.$e->getMessage());
